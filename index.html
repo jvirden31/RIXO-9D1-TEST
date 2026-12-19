@@ -170,7 +170,7 @@ body { overflow-x: hidden; }
 .tab { min-height: 52px; }
 input, select, textarea { font-size: 16px; min-height: 44px; }
 .opt-table button { min-height: 40px; }
-.alert-banner { background: #2a1740; border: 1px solid var(--purple); border-radius: 12px; padding: 13px 15px; margin-bottom: 14px; font-size: 14px; }
+.alert-banner { position: sticky; top: calc(8px + env(safe-area-inset-top)); z-index: 60; background: #2a1740; border: 1px solid var(--purple); border-radius: 12px; padding: 13px 15px; margin-bottom: 14px; font-size: 14px; }
 .watch-chip { display: inline-flex; align-items: center; gap: 8px; }
 .watch-chip button { background: transparent; border: 0; color: var(--red); font-size: 16px; min-height: 44px; min-width: 32px; cursor: pointer; }
 .fresh { color: var(--green); } .stale { color: var(--red); } .market-closed { color: var(--muted); }
@@ -260,6 +260,17 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .wt-opp{margin:12px 0;min-width:0;overflow-wrap:anywhere}
 .wt-check{display:flex;align-items:center;gap:10px;min-height:48px;color:var(--silver);font-size:14px}
 .wt-check input{min-height:24px;width:24px;flex:0 0 auto}
+/* Watchtower toggle: highlight follows the REAL state, set in wtRender on
+   every render. Never hardcode a lit button in HTML — a purple ON button
+   while Watchtower was off read as "it will not turn off" (iPhone, 9D-1). */
+.wt-box button.wt-state-on{background:var(--purple);color:#fff;border:2px solid #d8b4fe;font-weight:800;opacity:1}
+.wt-box button.wt-state-off{background:#7f1d2d;color:#fff;border:2px solid var(--red);font-weight:800;opacity:1}
+.wt-box button.wt-state-inactive{background:#21172e;color:var(--muted);border:1px solid #4c3264;font-weight:600;opacity:.65}
+/* .card strong is a 19px block (stat values); in Watchtower prose that made
+   Trend:/Momentum: huge headings with dangling separators (iPhone video). */
+.wt-box p.notice strong{display:inline;font-size:inherit;margin-top:0}
+.wt-box .order-item strong{display:inline;font-size:inherit;margin-top:0}
+.wt-box button:disabled{opacity:.45}
 </style>
 </head>
 <body>
@@ -683,10 +694,11 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     <p class="notice"><strong>In-app monitoring only while RIXO is open — no 24/7, no push, no calls, no sync yet.</strong> When this app is closed your iPhone runs none of its code, so nothing is watched and no alert can reach you. Checks happen on the existing live refresh, on fresh live quotes only (60 seconds for stocks/crypto, 120 seconds for EUR/USD); stale, missing or sample data never fires an alert. Rules are fixed and rule-based — the AI only explains facts when you tap it. Watchtower can never buy, sell, submit, close or change an order or position. Not financial advice.</p>
     <div id="wtOverview"></div>
     <div class="wt-grid">
-      <button class="primary" onclick="wtSetEnabled(true)">WATCHTOWER ON</button>
-      <button class="secondary" onclick="wtSetEnabled(false)">WATCHTOWER OFF</button>
+      <button class="secondary" id="wtOnBtn" aria-pressed="false" onclick="wtSetEnabled(true)">WATCHTOWER ON</button>
+      <button class="secondary" id="wtOffBtn" aria-pressed="false" onclick="wtSetEnabled(false)">WATCHTOWER OFF</button>
     </div>
-    <button class="secondary" onclick="wtEmergencyOff()">EMERGENCY OFF — STOP ALL WATCHTOWER ALERTS</button>
+    <button class="secondary" id="wtEmergencyBtn" onclick="wtEmergencyOff()">EMERGENCY OFF — STOP ALL WATCHTOWER ALERTS</button>
+    <button class="secondary" onclick="document.getElementById('wtScanSection').scrollIntoView()">GO TO OPPORTUNITY SCANNER ↓</button>
     <h3>ALERT HISTORY (THIS DEVICE, IN-APP)</h3>
     <div id="wtHistory"></div>
     <div class="wt-grid">
@@ -705,10 +717,10 @@ button:disabled { opacity: .45; cursor: not-allowed; }
     <input id="wtSymbols" type="text" placeholder="Blank = watchlist">
     <button class="primary" onclick="wtSaveSettingsFromForm()">SAVE WATCHTOWER SETTINGS</button>
     <div id="wtSettingsResult" class="notice"></div>
-    <h3>OPPORTUNITY SCANNER (RULE-BASED, TAP TO RUN)</h3>
+    <h3 id="wtScanSection">OPPORTUNITY SCANNER (RULE-BASED, TAP TO RUN)</h3>
     <p class="notice">Runs only when you tap, on genuine 1h candles for your monitored symbols, reusing the existing 60-second candle cache and the same cap of 6 uncached stock/forex symbols per scan as the Scanner. Strong setup, Developing setup or Risk warning — fixed indicator rules, not AI, not a prediction, no promised returns. No news, catalysts or fundamentals are used because RIXO has no such data. A low price is not a bargain. Long proposals only; a Risk warning never becomes a ticket.</p>
     <div id="wtScanCost" class="notice"></div>
-    <button class="primary" onclick="wtRunOpportunityScan()">RUN OPPORTUNITY SCAN</button>
+    <button class="primary" id="wtScanBtn" onclick="wtRunOpportunityScan()">RUN OPPORTUNITY SCAN</button>
     <div id="wtScanStatus" class="notice" aria-live="polite"></div>
     <div id="wtOpportunities"></div>
   </div>
@@ -5440,6 +5452,8 @@ const WT_SENSITIVITY = {
 let wtOpportunities = [];   // this session's scan results (alerts themselves persist in history)
 let wtScanRunning = false;
 let wtScanNote = "";
+let wtSettingsPopulated = false; // settings inputs are filled once, never stomped by a 30s live-refresh render mid-edit
+let wtQuoteFetcher = fetchLiveQuoteFromProxy; // test seam; Finnhub/Kraken quotes only, never a Twelve Data credit
 function wtDefaults() {
   // Independent Watchtower thresholds, deliberately NOT the per-trade 50%
   // exposure setting and NOT the $3 daily-loss limit (1% of the $300 start),
@@ -5789,7 +5803,7 @@ function wtAnalyzeOpportunity(symbol, quote, candles, opts) {
 function wtBuildTicket(opp, account) {
   if (!opp || !opp.ok || (opp.level !== "Strong setup" && opp.level !== "Developing setup"))
     return { ok: false, reason: "No ticket: only a Strong or Developing long setup gets a proposal. A Risk warning is a warning, and RIXO cannot short." };
-  if (!opp.fresh) return { ok: false, reason: "No ticket on a " + opp.quoteStatus + " quote. Refresh live data during market hours and scan again." };
+  if (!opp.fresh) return { ok: false, reason: "No ticket on a " + opp.quoteStatus + " quote. Refresh live data (crypto trades 24/7; stocks and forex need their market open) and scan again." };
   if (opp.candleStale) return { ok: false, reason: "No ticket: the 1h candles are stale or untimed (" + opp.candleNote + "), even though the quote is fresh. Scan again when current candles are available." };
   if (!(account.equity > 0)) return { ok: false, reason: "No ticket: paper equity is not above zero, so risk sizing has no meaning." };
   if (!opp.atr || opp.atr <= 0) return { ok: false, reason: "No ticket: ATR could not be calculated, so a stop distance would be a guess." };
@@ -5804,16 +5818,26 @@ function wtBuildTicket(opp, account) {
   const resistanceTarget = opp.resistance > entry + riskPerUnit;
   const target = resistanceTarget ? opp.resistance : entry + 2 * riskPerUnit;
   const rr = (target - entry) / riskPerUnit;
+  // The simulated fee is 0.5% EACH side. A tiny-ATR setup (EUR/USD 1h in the
+  // iPhone test: ATR 0.06% of price, 2R target ~0.18%) cannot clear ~1% of
+  // round-trip fees, so a ticket would be arithmetic nonsense. Refuse it.
+  if ((target - entry) / entry <= 2 * FEE_RATE)
+    return { ok: false, reason: "No ticket: the proposed target is only " + ((target - entry) / entry * 100).toFixed(2) +
+      "% above the entry, and the simulated fee is " + (FEE_RATE * 100) + "% each side (~" + (2 * FEE_RATE * 100) +
+      "% round trip), so fees alone would eat the whole plan. The setup above still stands as information." };
   const riskPct = wtNum(account.riskPct, 0.5, 0.01, 100);
   const riskDollars = account.equity * riskPct / 100;
   const qty = riskDollars / riskPerUnit, value = qty * entry;
   const affordable = Math.max(0, (account.buyingPower === undefined ? account.cash : account.buyingPower) / (1 + FEE_RATE));
+  const maxExposurePct = wtNum(account.maxExposurePct, 50, 1, 100);
+  const exposureCap = account.equity * maxExposurePct / 100; // risk sizing alone can demand ~all cash on a tiny stop
   const weaknesses = [];
   if (opp.rsi !== null && opp.rsi > 70) weaknesses.push("RSI " + opp.rsi.toFixed(1) + " is in the overbought zone — chasing here has higher reversal risk.");
   if (opp.bearish.length) weaknesses.push(opp.bearish.length + " indicator(s) voted bearish (see bearish evidence above).");
   if (!resistanceTarget && opp.resistance > entry) weaknesses.push("20-candle resistance " + fmtPrice(opp.symbol, opp.resistance) + " sits between the entry and the 2R target — price has to get through a recent ceiling first, and may not.");
   if (rr < 1) weaknesses.push("Reward/risk is under 1:1 — the nearby ceiling is close.");
   if (opp.support < stop) weaknesses.push("20-candle support " + fmtPrice(opp.symbol, opp.support) + " sits below the ATR stop, so the stop can trigger before support is tested.");
+  if (value > exposureCap) weaknesses.push("The risk-sized value " + money(value) + " exceeds your max exposure of " + maxExposurePct + "% of equity (" + money(exposureCap) + "), so the prefill amount is capped there.");
   if (value > affordable) weaknesses.push("The risk-sized value " + money(value) + " exceeds what your buying power can fund (" + money(affordable) + " after the simulated fee), so the prefill amount is capped and the real risk would be smaller than planned.");
   if (opp.unavailable.length) weaknesses.push("Incomplete data: " + opp.unavailable.join(", ") + " had too few candles and scored neutral.");
   weaknesses.push("1h candles only, no news or fundamentals, gaps and slippage are not modelled, and the simulated fee is " + (FEE_RATE * 100) + "% each side. A stop is not a guarantee — in this app orders are only checked while RIXO is open on a fresh quote.");
@@ -5821,13 +5845,15 @@ function wtBuildTicket(opp, account) {
     stop: stop, target: target, targetBasis: resistanceTarget ? "20-candle resistance" : "2x the stop distance (recent resistance was closer than 1R)",
     stopBasis: "1.5 x ATR 14 (" + fmtPrice(opp.symbol, opp.atr) + ") below the entry midpoint; 20-candle support is " + fmtPrice(opp.symbol, opp.support),
     rr: rr, riskPct: riskPct, riskDollars: riskDollars, qty: qty, value: value,
-    cappedAmount: Math.floor(Math.min(value, affordable)), exceedsCash: value > account.cash,
+    cappedAmount: Math.floor(Math.min(value, affordable, exposureCap)), exceedsCash: value > account.cash,
+    exceedsExposure: value > exposureCap, maxExposurePct: maxExposurePct,
     exceedsBuyingPower: value > affordable, weaknesses: weaknesses };
 }
 function wtTicketFor(opp) {
   const riskEl = document.getElementById("riskPct");
   return wtBuildTicket(opp, { equity: portfolio().equity, cash: state.cash,
-    buyingPower: buyingPower(), riskPct: riskEl ? Number(riskEl.value) : 0.5 });
+    buyingPower: buyingPower(), riskPct: riskEl ? Number(riskEl.value) : 0.5,
+    maxExposurePct: loadRiskSettings().maxExposurePct });
 }
 function wtCachedMultiTimeframe(symbol, now) {
   // Already-cached candles only (last 30 minutes). Watchtower never spends
@@ -5841,8 +5867,8 @@ function wtCachedMultiTimeframe(symbol, now) {
   }).filter(Boolean);
 }
 async function wtRunOpportunityScan() {
-  if (wtScanRunning) return [];
   const status = document.getElementById("wtScanStatus");
+  if (wtScanRunning) { if (status) status.textContent = "A scan is already running — wait for it to finish. No second scan was started and no extra credits were spent."; return []; }
   if (!watchtower.enabled) {
     wtScanNote = "Watchtower is OFF, so the Opportunity Scanner did not run and no credits were spent. Turn Watchtower on first.";
     if (status) status.textContent = wtScanNote;
@@ -5853,7 +5879,7 @@ async function wtRunOpportunityScan() {
     if (status) status.textContent = wtScanNote;
     return [];
   }
-  wtScanRunning = true;
+  wtScanRunning = true; wtRender();
   const now = Date.now();
   const plan = wtScanPlan(wtMonitoredSymbols(), liveQuotes, candleCache, watchtower.maxPrice, now);
   if (status) status.textContent = "Scanning genuine 1h candles… estimated cost up to " + plan.estimatedCredits +
@@ -5868,6 +5894,16 @@ async function wtRunOpportunityScan() {
       if (plan.fetchCredits.indexOf(symbol) >= 0) attemptedCredits++;
       candles = await fetchCandlesCached(symbol, "1h");
     } catch (err) { unavailable.push(symbol + " (" + err.message + ")"); continue; }
+    // Quotes age while candles fetch sequentially, and auto-refresh can be
+    // a minute behind (BTC was 82s old and "stale" on a weekend in the
+    // iPhone test). Re-ask for a non-fresh stock/crypto quote right before
+    // judging it: Finnhub/Kraken cost no Twelve Data credits. Forex is
+    // skipped (its quote IS a credit); a failed refresh keeps the old quote
+    // and its honest stale label. Freshness rules are not weakened.
+    if (symbolCategory(symbol) !== "forex" && marketIsOpen(symbol, Date.now()) &&
+        quoteStatus(symbol, liveQuotes[symbol], Date.now()) !== "fresh") {
+      try { const freshQ = await wtQuoteFetcher(symbol); if (freshQ && Number(freshQ.price) > 0) liveQuotes[symbol] = freshQ; } catch (e) {}
+    }
     let opp;
     try { opp = wtAnalyzeOpportunity(symbol, liveQuotes[symbol], candles,
       { now: Date.now(), sensitivity: watchtower.sensitivity, multiTimeframe: wtCachedMultiTimeframe(symbol, Date.now()) }); }
@@ -5923,6 +5959,8 @@ function wtAiExplainText(opp, ticket) {
 function wtExplainOpportunity(index) {
   const opp = wtOpportunities[index];
   if (!opp) return false;
+  if (aiChatLoading) { const s = document.getElementById("wtScanStatus");
+    if (s) s.textContent = "The AI Brain is already answering — wait for that reply, then tap Explain with AI again. Nothing was sent twice."; return false; }
   showPage("scanner", document.querySelectorAll(".tab")[3]);
   return sendAiBrainMessage(wtAiExplainText(opp, wtTicketFor(opp)));
 }
@@ -5942,7 +5980,7 @@ function wtCopyProposal(index) {
   const status = document.getElementById("wtScanStatus");
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text).then(function () {
-      if (status) status.textContent = "Proposal values copied. Nothing was ordered.";
+      if (status) status.textContent = "Proposal values copied. Nothing was ordered."; showAlertBanner("Proposal values copied. Nothing was ordered.");
     }).catch(function () { if (status) status.textContent = text; });
   } else if (status) status.textContent = text;
   return true;
@@ -5994,7 +6032,12 @@ function wtSetEnabled(on) {
   wtSave(); wtRender();
   return watchtower.enabled;
 }
-function wtEmergencyOff() { return wtSetEnabled(false); }
+function wtEmergencyOff() {
+  wtSetEnabled(false);
+  watchtower.lastState = "EMERGENCY OFF — all Watchtower alerts stopped on this device. Nothing is monitored and the Opportunity Scanner will not run until you tap WATCHTOWER ON. Your existing price alerts are unchanged.";
+  wtSave(); wtRender();
+  return watchtower.enabled;
+}
 function wtAcknowledge(id) {
   watchtower.history.forEach(function (h) { if (!id || h.id === id) h.acknowledged = true; });
   wtSave(); wtRender();
@@ -6016,16 +6059,42 @@ function wtSaveSettingsFromForm() {
     quietHours: { enabled: !!(quietEl && (quietEl.checked || quietEl.value === "on" && quietEl.checked)),
       start: val("wtQuietStart"), end: val("wtQuietEnd") },
     maxPrice: val("wtMaxPrice"), sensitivity: val("wtSensitivity"), symbols: symbols }));
+  wtSettingsPopulated = false; // show the saved (clamped) values once
   wtSave(); wtRender();
   const el = document.getElementById("wtSettingsResult");
   if (el) el.textContent = "Watchtower settings saved on this device only (rixo_watchtower_v1_test9d1). Monitored: " +
     wtMonitoredSymbols().join(", ") + (watchtower.symbols.length ? "" : " (your watchlist)") +
-    ". Unsupported symbols were dropped. Your paper account was not touched.";
+    ". Unsupported symbols were dropped." +
+    (watchtower.quietHours.enabled && watchtower.quietHours.start === watchtower.quietHours.end
+      ? " Quiet hours start and end at the same hour, so that window silences nothing." : "") +
+    " Your paper account was not touched.";
   return watchtower;
 }
 function wtRender() {
   const overview = document.getElementById("wtOverview");
   if (!overview) return;
+  // Toggle highlight = actual state, every render (init, tap, reload,
+  // settings save, live refresh). ON is purple ONLY while on; OFF and the
+  // emergency button go red while off, so off can never look like on.
+  const wtOn = watchtower.enabled === true;
+  const onBtn = document.getElementById("wtOnBtn");
+  const offBtn = document.getElementById("wtOffBtn");
+  const emBtn = document.getElementById("wtEmergencyBtn");
+  if (onBtn) {
+    onBtn.className = "secondary " + (wtOn ? "wt-state-on" : "wt-state-inactive");
+    onBtn.textContent = wtOn ? "● WATCHTOWER ON — CURRENT" : "WATCHTOWER ON";
+    onBtn.setAttribute("aria-pressed", wtOn ? "true" : "false");
+  }
+  if (offBtn) {
+    offBtn.className = "secondary " + (wtOn ? "wt-state-inactive" : "wt-state-off");
+    offBtn.textContent = wtOn ? "WATCHTOWER OFF" : "● WATCHTOWER OFF — CURRENT";
+    offBtn.setAttribute("aria-pressed", wtOn ? "false" : "true");
+  }
+  if (emBtn) {
+    emBtn.className = "secondary" + (wtOn ? "" : " wt-state-off");
+    emBtn.textContent = wtOn ? "EMERGENCY OFF — STOP ALL WATCHTOWER ALERTS"
+      : "■ EMERGENCY OFF — ALERTS STOPPED";
+  }
   const unacked = watchtower.history.filter(function (h) { return !h.acknowledged; }).length;
   overview.innerHTML =
     '<div class="label">WATCHTOWER ' + (watchtower.enabled ? "ON" : "OFF") + " · IN-APP ONLY</div>" +
@@ -6036,6 +6105,11 @@ function wtRender() {
         " — first fresh check today, not the market open") +
     " · Unacknowledged alerts: " + unacked + " · Cooldown " + watchtower.cooldownMinutes + " min · Quiet hours " +
     (watchtower.quietHours.enabled ? watchtower.quietHours.start + ":00–" + watchtower.quietHours.end + ":00 (banner suppressed, history still recorded)" : "off") + ".</p>";
+  const scanBtn = document.getElementById("wtScanBtn");
+  if (scanBtn) { scanBtn.disabled = wtScanRunning;
+    scanBtn.textContent = wtScanRunning ? "SCANNING… DO NOT TAP AGAIN" : "RUN OPPORTUNITY SCAN"; }
+  if (!wtSettingsPopulated) {
+  wtSettingsPopulated = true;
   const fields = { wtEquityDropDollars: watchtower.thresholds.equityDropDollars,
     wtEquityDropPct: watchtower.thresholds.equityDropPct, wtPositionAdversePct: watchtower.thresholds.positionAdversePct,
     wtConcentrationPct: watchtower.thresholds.concentrationPct, wtDrawdownPct: watchtower.thresholds.drawdownPct,
@@ -6049,6 +6123,7 @@ function wtRender() {
   });
   const quietEl = document.getElementById("wtQuietEnabled");
   if (quietEl) quietEl.checked = watchtower.quietHours.enabled;
+  }
   const plan = wtScanPlan(wtMonitoredSymbols(), liveQuotes, candleCache, watchtower.maxPrice, Date.now());
   const cost = document.getElementById("wtScanCost");
   if (cost) cost.textContent = dataMode !== "live"
@@ -6065,15 +6140,21 @@ function wtRender() {
           '<br><span class="notice">' + escapeHtml(new Date(h.t).toLocaleString()) + " · delivery: " +
           escapeHtml(h.delivery || "in-app") + (h.acknowledged ? " · acknowledged" : "") + "</span>" +
           (h.acknowledged ? "" : ' <button class="secondary" onclick="wtAcknowledge(\'' + escapeHtml(h.id) + '\')">Acknowledge</button>') + "</div>";
-      }).join("")
+      }).join("") + (watchtower.history.length > 20
+        ? '<p class="notice">Showing the newest 20 of ' + watchtower.history.length + ' alerts kept on this device.</p>' : "")
     : '<p class="notice">No Watchtower alerts yet. That can simply mean nothing crossed a threshold on a fresh quote while RIXO was open.</p>';
   const list = document.getElementById("wtOpportunities");
   if (!list) return;
   list.innerHTML = wtOpportunities.length ? wtOpportunities.map(function (o, i) {
+    // Freshness is re-judged NOW, not frozen at scan time: a result left on
+    // screen must lose its ticket when its quote ages past the window.
+    o.quoteStatus = quoteStatus(o.symbol, { timestamp: o.quoteAt }, Date.now());
+    o.fresh = o.quoteStatus === "fresh";
+    if (o.lastCandleAt) o.candleStale = Date.now() - o.lastCandleAt > 2 * 3600000;
     const ticket = wtTicketFor(o);
     return '<div class="card wt-opp"><div class="label">RULE-BASED — NOT AI, NOT A PREDICTION</div>' +
       "<h3>" + escapeHtml(o.symbol) + " · " + escapeHtml(o.level) + (o.fresh ? "" : " · " + escapeHtml(o.quoteStatus.toUpperCase()) + " QUOTE — NO ALERT, NO TICKET") + "</h3>" +
-      "<p class=\"notice\">Verified quote " + fmtPrice(o.symbol, o.price) + " via " + escapeHtml(o.provider) + " at " +
+      "<p class=\"notice\">Quote " + fmtPrice(o.symbol, o.price) + " via " + escapeHtml(o.provider) + " at " +
       escapeHtml(new Date(o.quoteAt).toLocaleString()) + " (" + escapeHtml(o.quoteStatus) + ") · " + o.candleCount +
       " genuine 1h candles via " + escapeHtml(o.candleProvider) + " · " + escapeHtml(o.candleNote) +
       (o.unavailable.length ? " · INCOMPLETE: " + escapeHtml(o.unavailable.join(", ")) + " scored neutral" : "") + "</p>" +
@@ -6095,7 +6176,7 @@ function wtRender() {
           " · Size: risk " + ticket.riskPct + "% of equity = " + money(ticket.riskDollars) + " → about " +
           ticket.qty.toFixed(6) + " units / " + money(ticket.value) +
           (ticket.exceedsCash ? " — EXCEEDS your cash " + money(state.cash) : "") +
-          (ticket.exceedsBuyingPower ? "; prefill would be capped at " + money(ticket.cappedAmount) : "") + ".</p>" +
+          ((ticket.exceedsBuyingPower || ticket.exceedsExposure) ? "; prefill would be capped at " + money(ticket.cappedAmount) : "") + ".</p>" +
           "<p class=\"notice\"><strong>Weaknesses:</strong> " + escapeHtml(ticket.weaknesses.join(" ")) + "</p>" +
           '<button class="secondary" onclick="wtPrefillOrderForm(' + i + ')">Prefill order form for my review</button>' +
           '<button class="secondary" onclick="wtCopyProposal(' + i + ')">Copy proposal values</button>'
