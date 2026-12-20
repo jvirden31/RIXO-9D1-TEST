@@ -271,6 +271,12 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .wt-box p.notice strong{display:inline;font-size:inherit;margin-top:0}
 .wt-box .order-item strong{display:inline;font-size:inherit;margin-top:0}
 .wt-box button:disabled{opacity:.45}
+.wt-price-status{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:800;letter-spacing:.04em;vertical-align:middle}
+.wt-status-live{background:#0d3320;color:#5eeaa0;border:1px solid #22c55e}
+.wt-status-stale{background:#3a2a08;color:#fbbf24;border:1px solid #f59e0b}
+.wt-status-closed{background:#2a2438;color:var(--muted);border:1px solid #6b5b84}
+.wt-countdown{display:block;text-align:center;font-weight:800;font-size:16px;color:#fbbf24;background:#241a08;border:1px solid #f59e0b;border-radius:12px;padding:10px;margin:10px 0;overflow-wrap:anywhere}
+.wt-ticket-expired{display:block;text-align:center;font-weight:800;color:#fca5a5;background:#33111a;border:1px solid var(--red);border-radius:12px;padding:10px;margin:10px 0;overflow-wrap:anywhere}
 </style>
 </head>
 <body>
@@ -5443,6 +5449,7 @@ try{ if(window.speechSynthesis&&"onvoiceschanged" in window.speechSynthesis)
 const WATCHTOWER_KEY = "rixo_watchtower_v1_test9d1";
 const WT_HISTORY_MAX = 100;
 const WT_SCAN_UNCACHED_CAP = 6; // same uncached stock/forex cap as the existing Scanner
+const WT_TICKET_MAX_DOLLARS = 150; // ABSOLUTE per-ticket safety cap (user spec, v22): a proposal never exceeds $150, whatever equity, cash or settings say
 const WT_CORE_ORDER_SYMBOLS = ["AAPL", "NVDA", "TSLA", "SPY", "BTC", "ETH", "EURUSD"]; // symbols the existing order form offers
 const WT_SENSITIVITY = {
   conservative: { strong: 70, developing: 45 },
@@ -5454,6 +5461,7 @@ let wtScanRunning = false;
 let wtScanNote = "";
 let wtSettingsPopulated = false; // settings inputs are filled once, never stomped by a 30s live-refresh render mid-edit
 let wtQuoteFetcher = fetchLiveQuoteFromProxy; // test seam; Finnhub/Kraken quotes only, never a Twelve Data credit
+let wtCountdownTimer = null; // 1s ticket-countdown ticker, runs ONLY while a fresh scan result is on screen
 function wtDefaults() {
   // Independent Watchtower thresholds, deliberately NOT the per-trade 50%
   // exposure setting and NOT the $3 daily-loss limit (1% of the $300 start),
@@ -5829,6 +5837,7 @@ function wtBuildTicket(opp, account) {
   const riskDollars = account.equity * riskPct / 100;
   const qty = riskDollars / riskPerUnit, value = qty * entry;
   const affordable = Math.max(0, (account.buyingPower === undefined ? account.cash : account.buyingPower) / (1 + FEE_RATE));
+  const cashCap = Math.max(0, (Number(account.cash) || 0) / (1 + FEE_RATE)); // fee-inclusive: the amount plus its fee can never take every cent of cash
   const maxExposurePct = wtNum(account.maxExposurePct, 50, 1, 100);
   const exposureCap = account.equity * maxExposurePct / 100; // risk sizing alone can demand ~all cash on a tiny stop
   const weaknesses = [];
@@ -5839,15 +5848,87 @@ function wtBuildTicket(opp, account) {
   if (opp.support < stop) weaknesses.push("20-candle support " + fmtPrice(opp.symbol, opp.support) + " sits below the ATR stop, so the stop can trigger before support is tested.");
   if (value > exposureCap) weaknesses.push("The risk-sized value " + money(value) + " exceeds your max exposure of " + maxExposurePct + "% of equity (" + money(exposureCap) + "), so the prefill amount is capped there.");
   if (value > affordable) weaknesses.push("The risk-sized value " + money(value) + " exceeds what your buying power can fund (" + money(affordable) + " after the simulated fee), so the prefill amount is capped and the real risk would be smaller than planned.");
+  if (value > WT_TICKET_MAX_DOLLARS) weaknesses.push("The risk-sized value " + money(value) + " exceeds the " + money(WT_TICKET_MAX_DOLLARS) + " per-ticket safety cap, so the prefill amount is capped at " + money(WT_TICKET_MAX_DOLLARS) + " or less. That cap is absolute — it does not grow with your equity.");
   if (opp.unavailable.length) weaknesses.push("Incomplete data: " + opp.unavailable.join(", ") + " had too few candles and scored neutral.");
   weaknesses.push("1h candles only, no news or fundamentals, gaps and slippage are not modelled, and the simulated fee is " + (FEE_RATE * 100) + "% each side. A stop is not a guarantee — in this app orders are only checked while RIXO is open on a fresh quote.");
   return { ok: true, symbol: opp.symbol, entryLow: entryLow, entryHigh: entryHigh, entry: entry,
     stop: stop, target: target, targetBasis: resistanceTarget ? "20-candle resistance" : "2x the stop distance (recent resistance was closer than 1R)",
     stopBasis: "1.5 x ATR 14 (" + fmtPrice(opp.symbol, opp.atr) + ") below the entry midpoint; 20-candle support is " + fmtPrice(opp.symbol, opp.support),
     rr: rr, riskPct: riskPct, riskDollars: riskDollars, qty: qty, value: value,
-    cappedAmount: Math.floor(Math.min(value, affordable, exposureCap)), exceedsCash: value > account.cash,
+    cappedAmount: Math.floor(Math.min(value, affordable, cashCap, exposureCap, WT_TICKET_MAX_DOLLARS)),
+    exceedsCash: value > account.cash,
     exceedsExposure: value > exposureCap, maxExposurePct: maxExposurePct,
+    exceedsSafetyCap: value > WT_TICKET_MAX_DOLLARS, safetyCap: WT_TICKET_MAX_DOLLARS,
     exceedsBuyingPower: value > affordable, weaknesses: weaknesses };
+}
+/* --- v22: price status label + ticket countdown ---
+   A ticket lives only as long as the quote it was built from: stocks and
+   crypto 60s from the provider timestamp, EUR/USD 120s (its existing
+   freshness window — the countdown says so, it is never stretched to look
+   like 60s, and never reset by a newer quote arriving elsewhere in the
+   app). The 1h-candle staleness line can end it sooner. Expiry is judged
+   again at render, at copy and at prefill, so an expired ticket cannot be
+   used without a fresh scan even if the screen was never re-rendered. */
+function wtPriceStatusLabel(status) {
+  return status === "fresh" ? "LIVE" : status === "market-closed" ? "MARKET CLOSED" : "STALE";
+}
+function wtPriceStatusHtml(status) {
+  const label = wtPriceStatusLabel(status);
+  const cls = label === "LIVE" ? "wt-status-live" : label === "MARKET CLOSED" ? "wt-status-closed" : "wt-status-stale";
+  return '<span class="wt-price-status ' + cls + '">' + label + "</span>";
+}
+function wtTicketExpiry(opp) {
+  if (!opp || !Number.isFinite(Number(opp.quoteAt)) || Number(opp.quoteAt) <= 0) return null;
+  let expiry = Number(opp.quoteAt) + freshnessWindowMs(opp.symbol);
+  if (Number(opp.lastCandleAt) > 0) expiry = Math.min(expiry, Number(opp.lastCandleAt) + 2 * 3600000);
+  return expiry;
+}
+function wtRefreshOppFreshness(opp, now) {
+  now = now === undefined ? Date.now() : now;
+  if (!opp) return opp;
+  opp.quoteStatus = quoteStatus(opp.symbol, { timestamp: opp.quoteAt }, now);
+  opp.fresh = opp.quoteStatus === "fresh";
+  if (opp.lastCandleAt) opp.candleStale = now - opp.lastCandleAt > 2 * 3600000;
+  return opp;
+}
+function wtCountdownText(opp, now) {
+  now = now === undefined ? Date.now() : now;
+  const expiry = wtTicketExpiry(opp);
+  if (expiry === null) return "Ticket expired — run a fresh scan.";
+  if (now > expiry) return "Ticket expired — run a fresh scan."; // freshness is inclusive of the window edge, same as quoteStatus
+  const left = Math.ceil((expiry - now) / 1000);
+  return "Ticket expires in " + left + "s (" + freshnessWindowSeconds(opp.symbol) +
+    "-second quote window" + (opp.symbol === "EURUSD" ? " for EUR/USD" : "") +
+    "). After that it cannot be used — run a fresh scan.";
+}
+function wtStopCountdownTimer() {
+  if (wtCountdownTimer !== null) { clearInterval(wtCountdownTimer); wtCountdownTimer = null; }
+}
+function wtEnsureCountdownTimer() {
+  // Battery-sane: one 1s interval, only while a fresh result is on screen.
+  const anyFresh = wtOpportunities.some(function (o) { return o.fresh; });
+  if (!anyFresh) { wtStopCountdownTimer(); return; }
+  if (wtCountdownTimer !== null) return;
+  wtCountdownTimer = setInterval(function () { wtTickCountdowns(); }, 1000);
+}
+function wtTickCountdowns(now) {
+  now = now === undefined ? Date.now() : now;
+  if (document.hidden) return; // iOS suspends us in the background anyway; the next visible tick re-judges expiry
+  let changed = false;
+  wtOpportunities.forEach(function (o) {
+    const was = o.fresh, wasCandleStale = o.candleStale;
+    wtRefreshOppFreshness(o, now);
+    if (o.fresh !== was || o.candleStale !== wasCandleStale) changed = true;
+  });
+  if (changed) { wtRender(); return; } // expiry: one re-render removes the ticket and its buttons
+  // Otherwise update ONLY the countdown lines. No re-render, so settings
+  // inputs, focus and scroll position are never touched by the ticker.
+  const els = document.querySelectorAll ? document.querySelectorAll("[data-wt-countdown]") : [];
+  Array.prototype.forEach.call(els, function (el) {
+    const opp = wtOpportunities[Number(el.getAttribute("data-wt-countdown"))];
+    if (opp) el.textContent = wtCountdownText(opp, now);
+  });
+  if (!wtOpportunities.some(function (o) { return o.fresh; })) wtStopCountdownTimer();
 }
 function wtTicketFor(opp) {
   const riskEl = document.getElementById("riskPct");
@@ -5975,7 +6056,9 @@ function wtProposalText(opp, ticket) {
 }
 function wtCopyProposal(index) {
   const opp = wtOpportunities[index]; if (!opp) return false;
-  const ticket = wtTicketFor(opp); if (!ticket.ok) return false;
+  wtRefreshOppFreshness(opp, Date.now()); // an expired ticket is not copyable either
+  const ticket = wtTicketFor(opp);
+  if (!ticket.ok) { wtRender(); return false; }
   const text = wtProposalText(opp, ticket);
   const status = document.getElementById("wtScanStatus");
   if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -5997,8 +6080,11 @@ function wtPrefillOrderForm(index) {
   const status = document.getElementById("wtScanStatus");
   const refuse = function (why) { if (status) status.textContent = why; showAlertBanner(why); return false; };
   if (!opp) return refuse("That scan result is gone — run the Opportunity Scanner again. Nothing was ordered.");
+  wtRefreshOppFreshness(opp, Date.now()); // expiry is judged NOW: a newer quote elsewhere never revives this ticket
   const ticket = wtTicketFor(opp);
-  if (!ticket.ok) return refuse(ticket.reason);
+  if (!ticket.ok) { wtRender(); return refuse(opp.wtTicketIssued
+    ? "That ticket has EXPIRED (" + freshnessWindowSeconds(opp.symbol) + "-second quote window). Nothing was prefilled — run a fresh scan."
+    : ticket.reason); }
   if (WT_CORE_ORDER_SYMBOLS.indexOf(opp.symbol) < 0)
     return refuse(opp.symbol + " is watchlist-only in RIXO — the order form does not offer it, so nothing was prefilled. Use Copy proposal values instead.");
   const q = wtFreshQuote(opp.symbol, Date.now());
@@ -6148,13 +6234,12 @@ function wtRender() {
   list.innerHTML = wtOpportunities.length ? wtOpportunities.map(function (o, i) {
     // Freshness is re-judged NOW, not frozen at scan time: a result left on
     // screen must lose its ticket when its quote ages past the window.
-    o.quoteStatus = quoteStatus(o.symbol, { timestamp: o.quoteAt }, Date.now());
-    o.fresh = o.quoteStatus === "fresh";
-    if (o.lastCandleAt) o.candleStale = Date.now() - o.lastCandleAt > 2 * 3600000;
+    wtRefreshOppFreshness(o, Date.now());
     const ticket = wtTicketFor(o);
+    if (ticket.ok) o.wtTicketIssued = true; // so expiry can say EXPIRED, not pretend no ticket ever existed
     return '<div class="card wt-opp"><div class="label">RULE-BASED — NOT AI, NOT A PREDICTION</div>' +
       "<h3>" + escapeHtml(o.symbol) + " · " + escapeHtml(o.level) + (o.fresh ? "" : " · " + escapeHtml(o.quoteStatus.toUpperCase()) + " QUOTE — NO ALERT, NO TICKET") + "</h3>" +
-      "<p class=\"notice\">Quote " + fmtPrice(o.symbol, o.price) + " via " + escapeHtml(o.provider) + " at " +
+      "<p class=\"notice\">Quote " + fmtPrice(o.symbol, o.price) + " " + wtPriceStatusHtml(o.quoteStatus) + " via " + escapeHtml(o.provider) + " at " +
       escapeHtml(new Date(o.quoteAt).toLocaleString()) + " (" + escapeHtml(o.quoteStatus) + ") · " + o.candleCount +
       " genuine 1h candles via " + escapeHtml(o.candleProvider) + " · " + escapeHtml(o.candleNote) +
       (o.unavailable.length ? " · INCOMPLETE: " + escapeHtml(o.unavailable.join(", ")) + " scored neutral" : "") + "</p>" +
@@ -6169,20 +6254,28 @@ function wtRender() {
       "<p class=\"notice\"><strong>Data used:</strong> " + escapeHtml(o.used) + " A low price is not a bargain. Not financial advice.</p>" +
       (ticket.ok
         ? '<div class="paper-label" role="note">PROPOSAL — NOT AN ORDER — NOT EXECUTED</div>' +
-          "<p class=\"notice\">Entry range " + fmtPrice(o.symbol, ticket.entryLow) + " – " + fmtPrice(o.symbol, ticket.entryHigh) +
+          '<div class="wt-countdown" data-wt-countdown="' + i + '">' + escapeHtml(wtCountdownText(o, Date.now())) + "</div>" +
+          "<p class=\"notice\">Ticket price " + fmtPrice(o.symbol, o.price) + " " + wtPriceStatusHtml(o.quoteStatus) +
+          " · Entry range " + fmtPrice(o.symbol, ticket.entryLow) + " – " + fmtPrice(o.symbol, ticket.entryHigh) +
           " · Stop " + fmtPrice(o.symbol, ticket.stop) + " (" + escapeHtml(ticket.stopBasis) + ")" +
           " · Target " + fmtPrice(o.symbol, ticket.target) + " (" + escapeHtml(ticket.targetBasis) + ")" +
           " · Reward/risk " + ticket.rr.toFixed(2) + ":1 (arithmetic, not a forecast)" +
           " · Size: risk " + ticket.riskPct + "% of equity = " + money(ticket.riskDollars) + " → about " +
           ticket.qty.toFixed(6) + " units / " + money(ticket.value) +
           (ticket.exceedsCash ? " — EXCEEDS your cash " + money(state.cash) : "") +
-          ((ticket.exceedsBuyingPower || ticket.exceedsExposure) ? "; prefill would be capped at " + money(ticket.cappedAmount) : "") + ".</p>" +
+          ((ticket.exceedsBuyingPower || ticket.exceedsExposure || ticket.exceedsSafetyCap) ? "; prefill would be capped at " + money(ticket.cappedAmount) : "") +
+          " · Per-ticket safety cap " + money(ticket.safetyCap) + ".</p>" +
           "<p class=\"notice\"><strong>Weaknesses:</strong> " + escapeHtml(ticket.weaknesses.join(" ")) + "</p>" +
           '<button class="secondary" onclick="wtPrefillOrderForm(' + i + ')">Prefill order form for my review</button>' +
           '<button class="secondary" onclick="wtCopyProposal(' + i + ')">Copy proposal values</button>'
-        : "<p class=\"notice\">" + escapeHtml(ticket.reason) + "</p>") +
+        : (o.wtTicketIssued
+            ? '<div class="wt-ticket-expired" role="note">TICKET EXPIRED — ' + wtPriceStatusLabel(o.quoteStatus) +
+              " — run a fresh scan. An expired ticket cannot be prefilled or copied.</div>" +
+              "<p class=\"notice\">" + escapeHtml(ticket.reason) + "</p>"
+            : "<p class=\"notice\">" + escapeHtml(ticket.reason) + "</p>")) +
       '<button class="secondary" onclick="wtExplainOpportunity(' + i + ')">Explain with AI</button></div>';
   }).join("") : '<p class="notice">No opportunity scan results this session. The scanner runs only when you tap it.</p>';
+  wtEnsureCountdownTimer();
 }
 /* WT-END */
 
