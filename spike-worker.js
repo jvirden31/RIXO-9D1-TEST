@@ -10,11 +10,35 @@
 // and are WALL-ish, not CPU. They are logged for shape only — never use them
 // as the gate. Waiting on fetch/D1 does not count as CPU; parsing does.
 //
+// Hbk deploys this himself in his iPhone browser. Nothing here is connected
+// to production, and the 24-hour test starts only after he deploys it.
+//
+// Every 5-minute cron run simulates the real workload shape end to end:
+// a FAKE snapshot "upload" (size check + JSON parse + strict validation,
+// same code path as POST /simulate-upload), then the Watchtower checks.
+// The snapshot is discarded after each run — nothing is stored anywhere.
+//
+// Endpoints:
+//   GET  /health  (also /status and /)  status, modes, what is/is not real
+//   GET  /run?mode=base|alert|scanner|worst   one simulated check on demand
+//   POST /simulate-upload   fake snapshot JSON only, max 16 KB, strict
+//        validation, unexpected fields rejected, no tokens accepted,
+//        nothing stored, response is counts only (body is never echoed
+//        or logged). Do NOT send real account data to this spike.
+//
 // Modes (cron rotates them; /run?mode=... runs one on demand):
-//   base    8 parallel public quote fetches + snapshot parse + rules (11 symbols)
+//   base    fake upload validation + 8 public quote fetches + rules (11 symbols)
 //   alert   base + VAPID ES256 sign + 1 RFC 8291 push encryption
 //   scanner base + parse 6x200 synthetic candles + EMA/RSI/ATR
 //   worst   scanner + VAPID + 2 push encryptions
+//
+// CPU REPORTING: each run logs one JSON line (mode, fetch statuses, counts,
+// section wall timings). The real CPU number is Cloudflare's own cpuTime on
+// that same log invocation in Workers Logs — in-code timings are coarsened
+// wall time, never the gate. Keep the logs for the final report: per mode,
+// count, p50, p99, max cpuTime, and any CPU-limit terminations. Pass bar:
+// p99 comfortably under the free 10 ms in every mode, zero terminations.
+// Fail = STOP, no paid fallback without Hbk's separate approval.
 // Fetch stand-in: Kraken PUBLIC ticker (no key), 8 parallel subrequests to
 // approximate 8 quote subrequests in the real design. Kraken may rate-limit
 // shared Cloudflare IPs (small error bodies = less parse CPU), so statuses
@@ -63,7 +87,7 @@ const ub64 = s => Uint8Array.from(
 const cat = (...a) => { const o = new Uint8Array(a.reduce((n,x)=>n+x.length,0));
   let i=0; for (const x of a){ o.set(x,i); i+=x.length; } return o; };
 
-let keyCache = null, candleJson = null, lastHttpRun = 0;
+let keyCache = null, candleJson = null, lastHttpRun = 0, lastUpload = 0;
 
 async function keys() {
   if (!keyCache) keyCache = {
@@ -208,11 +232,124 @@ function scannerMath() {
   return out;
 }
 
+// --- Simulated snapshot upload: strict validation, nothing stored ---
+// Same code path for the cron simulation and POST /simulate-upload, so the
+// 24h CPU numbers include real validation work. Fake data only.
+const UPLOAD_MAX_BYTES = 16384;
+const isObj = v => !!v && typeof v === "object" && !Array.isArray(v);
+const isNum = (v, min, max) =>
+  typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
+const isSymList = v => Array.isArray(v) && v.length <= SYMBOLS.length &&
+  new Set(v).size === v.length && v.every(s => SYMBOLS.includes(s));
+
+function exactFields(obj, allowed, required, label) {
+  if (!isObj(obj)) return label + " must be an object";
+  for (const k of Object.keys(obj))
+    if (!allowed.includes(k)) return "unexpected field: " + label + "." + k;
+  for (const k of required)
+    if (!(k in obj)) return "missing field: " + label + "." + k;
+  return null;
+}
+
+function validateSnapshot(s) { // returns an error string, or null if valid
+  const TOP = ["snapshotAt","appVersion","timezone","cash","positions",
+    "openOrders","watchlist","maxExposurePct","equityPeak","baseline","watchtower"];
+  let e = exactFields(s, TOP, TOP, "snapshot"); if (e) return e;
+  if (!isNum(s.snapshotAt, 0, 4e12)) return "snapshotAt invalid";
+  if (typeof s.appVersion !== "string" || s.appVersion.length > 20)
+    return "appVersion invalid";
+  if (typeof s.timezone !== "string" || s.timezone.length > 40)
+    return "timezone invalid";
+  try { new Intl.DateTimeFormat("en-US", { timeZone: s.timezone }); }
+  catch (x) { return "timezone unknown"; }
+  if (!isNum(s.cash, 0, 1e7)) return "cash invalid";
+  if (!isNum(s.maxExposurePct, 1, 100)) return "maxExposurePct invalid";
+  if (!isNum(s.equityPeak, 0, 1e7)) return "equityPeak invalid";
+  if (!isSymList(s.watchlist)) return "watchlist invalid";
+  if (!Array.isArray(s.positions) || s.positions.length > 20)
+    return "positions invalid";
+  const POS = ["kind","symbol","qty","entry","cost","entryFee","contracts",
+    "optionType","strike","expiryAt","expiryDays","premiumEntry"];
+  for (const p of s.positions) {
+    e = exactFields(p, POS, ["kind","symbol","cost"], "position"); if (e) return e;
+    if (!["stock","crypto","option"].includes(p.kind)) return "position.kind invalid";
+    if (!SYMBOLS.includes(p.symbol)) return "position.symbol not supported";
+    for (const k of ["qty","entry","cost","entryFee","contracts","strike","premiumEntry"])
+      if (k in p && !isNum(p[k], 0, 1e7)) return "position." + k + " invalid";
+    if ("optionType" in p && !["call","put"].includes(p.optionType))
+      return "position.optionType invalid";
+    for (const k of ["expiryAt","expiryDays"]) // null = unknown, never invented
+      if (k in p && p[k] !== null && !isNum(p[k], 0, 4e12))
+        return "position." + k + " invalid";
+  }
+  if (!Array.isArray(s.openOrders) || s.openOrders.length > 20)
+    return "openOrders invalid";
+  const ORD = ["id","type","symbol","trigger","amount","expiresAt"];
+  for (const o of s.openOrders) {
+    e = exactFields(o, ORD, ORD, "order"); if (e) return e;
+    if (typeof o.id !== "string" || !o.id || o.id.length > 40) return "order.id invalid";
+    if (!["limit-buy","limit-sell","stop-loss","take-profit"].includes(o.type))
+      return "order.type invalid";
+    if (!SYMBOLS.includes(o.symbol)) return "order.symbol not supported";
+    if (!isNum(o.trigger, 0.0001, 1e7) || !isNum(o.amount, 0.01, 1e7))
+      return "order trigger/amount invalid";
+    if (o.expiresAt !== null && !isNum(o.expiresAt, 0, 4e12))
+      return "order.expiresAt invalid";
+  }
+  e = exactFields(s.baseline, ["date","equity","prices"],
+    ["date","equity","prices"], "baseline"); if (e) return e;
+  if (typeof s.baseline.date !== "string" || s.baseline.date.length > 20)
+    return "baseline.date invalid";
+  if (!isNum(s.baseline.equity, 0, 1e7)) return "baseline.equity invalid";
+  if (!isObj(s.baseline.prices)) return "baseline.prices invalid";
+  for (const [k, v] of Object.entries(s.baseline.prices)) {
+    if (!SYMBOLS.includes(k)) return "baseline.prices symbol not supported";
+    if (!isNum(v, 0.0001, 1e7)) return "baseline.prices value invalid";
+  }
+  const WT = ["enabled","symbols","maxPrice","sensitivity","cooldownMinutes",
+    "quietHours","thresholds"];
+  e = exactFields(s.watchtower, WT, WT, "watchtower"); if (e) return e;
+  const w = s.watchtower;
+  if (typeof w.enabled !== "boolean") return "watchtower.enabled invalid";
+  if (!isSymList(w.symbols)) return "watchtower.symbols invalid";
+  if (!isNum(w.maxPrice, 0.01, 1e7)) return "watchtower.maxPrice invalid";
+  if (!["low","normal","high"].includes(w.sensitivity))
+    return "watchtower.sensitivity invalid";
+  if (!isNum(w.cooldownMinutes, 0, 1440)) return "watchtower.cooldownMinutes invalid";
+  e = exactFields(w.quietHours, ["start","end","bypass"],
+    ["start","end","bypass"], "quietHours"); if (e) return e;
+  if (!/^\d{2}:\d{2}$/.test(w.quietHours.start) ||
+      !/^\d{2}:\d{2}$/.test(w.quietHours.end) ||
+      typeof w.quietHours.bypass !== "boolean") return "quietHours invalid";
+  const TH = ["equityDropUsd","equityDropPct","drawdownPct","positionLossPct",
+    "concentrationPct","movePct","nearOrderPct"];
+  e = exactFields(w.thresholds, TH, TH, "thresholds"); if (e) return e;
+  if (!isNum(w.thresholds.equityDropUsd, 0.01, 100000))
+    return "thresholds.equityDropUsd invalid";
+  for (const k of TH.slice(1))
+    if (!isNum(w.thresholds[k], 0.01, 100)) return "thresholds." + k + " invalid";
+  return null;
+}
+
+function parseUpload(text) { // size cap + parse + strict validation
+  const bytes = enc.encode(text).length;
+  if (bytes > UPLOAD_MAX_BYTES)
+    return { status: 413, error: "snapshot too large (max " + UPLOAD_MAX_BYTES + " bytes)" };
+  let snap;
+  try { snap = JSON.parse(text); }
+  catch (x) { return { status: 400, error: "body is not valid JSON" }; }
+  const error = validateSnapshot(snap);
+  return error ? { status: 400, error } : { snap, bytes };
+}
+
 async function run(mode, env, opts = {}) {
   const t = {}; const t0 = performance.now(); let mark = t0;
   const lap = n => { const n2 = performance.now(); t[n] = +(n2-mark).toFixed(3); mark = n2; };
   const cold = !keyCache;
-  const snap = JSON.parse(SNAPSHOT_JSON); lap("snapshotParse");
+  // Simulated 5-minute upload: same validation as POST /simulate-upload.
+  const up = parseUpload(SNAPSHOT_JSON);
+  if (up.error) throw new Error("spike fixture failed validation: " + up.error);
+  const snap = up.snap; lap("uploadValidate");
   const f = await fetchQuotes(opts.nofetch); lap("fetchWall"); // wall, not CPU
   const ev = evaluate(snap, f.quotes); lap("rules");
   let d1 = "not-bound";
@@ -238,6 +375,7 @@ async function run(mode, env, opts = {}) {
     lap("pushCrypto");
   }
   const result = { spike:"rixo-cpu-spike", mode, coldIsolate: cold, at: new Date().toISOString(),
+    uploadBytes: up.bytes, uploadValid: true, stored: false,
     fetchStatuses: f.statuses, fetchBytes: f.bytes, d1,
     alerts: ev.alerts.length, quiet: ev.quiet,
     scanned: scan ? Object.keys(scan).length : 0, pushBytes,
@@ -256,13 +394,62 @@ export default {
   },
   async fetch(request, env) {
     const u = new URL(request.url);
-    if (u.pathname !== "/run")
-      return Response.json({ spike:"rixo-cpu-spike", use:"/run?mode=base|alert|scanner|worst" });
-    if (Date.now() - lastHttpRun < 5000)
-      return Response.json({ error:"spike rate guard, wait 5s" }, { status:429 });
-    lastHttpRun = Date.now();
-    const mode = ["base","alert","scanner","worst"].includes(u.searchParams.get("mode"))
-      ? u.searchParams.get("mode") : "base";
-    return Response.json(await run(mode, env, { nofetch: u.searchParams.get("nofetch") === "1" }));
+    if (["/", "/health", "/status"].includes(u.pathname)) {
+      if (request.method !== "GET")
+        return Response.json({ error:"GET only" }, { status:405 });
+      return Response.json({ ok:true, spike:"rixo-cpu-spike", version:"spike-2",
+        at: new Date().toISOString(),
+        purpose:"throwaway 24h CPU test for 9D-2, delete after the report",
+        cron:"*/5 * * * * (set in dashboard; fake upload + Watchtower checks)",
+        modes:["base","alert","scanner","worst"],
+        endpoints:["GET /health","GET /run?mode=base|alert|scanner|worst",
+          "POST /simulate-upload (fake JSON, max 16 KB, nothing stored)"],
+        d1: env && env.DB ? "bound" : "not-bound",
+        data:"fake fixtures only; no account data, no tokens, no secrets, " +
+          "no connection to production, no trading, nothing stored",
+        cpu:"real CPU is Cloudflare Logs cpuTime per invocation, " +
+          "not the wall timings in responses" });
+    }
+    if (u.pathname === "/simulate-upload") {
+      if (request.method !== "POST")
+        return Response.json({ error:"POST only" }, { status:405 });
+      if (request.headers.get("authorization"))
+        return Response.json({ error:"spike accepts no tokens" }, { status:400 });
+      if (!(request.headers.get("content-type") || "").includes("application/json"))
+        return Response.json({ error:"content-type must be application/json" },
+          { status:415 });
+      if (Date.now() - lastUpload < 1000)
+        return Response.json({ error:"spike rate guard, wait 1s" }, { status:429 });
+      lastUpload = Date.now();
+      const declared = Number(request.headers.get("content-length"));
+      if (Number.isFinite(declared) && declared > UPLOAD_MAX_BYTES)
+        return Response.json({ error:"snapshot too large" }, { status:413 });
+      const t0 = performance.now();
+      const up = parseUpload(await request.text());
+      if (up.error) return Response.json({ ok:false, error:up.error },
+        { status: up.status });
+      // Rules on synthetic quotes, then discard. No storage, no echo, no
+      // body in logs — counts only.
+      const ev = evaluate(up.snap, syntheticQuotes());
+      const result = { ok:true, spike:"rixo-cpu-spike", endpoint:"simulate-upload",
+        at: new Date().toISOString(), uploadBytes: up.bytes, stored:false,
+        positions: up.snap.positions.length, openOrders: up.snap.openOrders.length,
+        watchlist: up.snap.watchlist.length, alerts: ev.alerts.length,
+        quiet: ev.quiet, wallMs: +(performance.now()-t0).toFixed(3),
+        note:"fake data only, discarded; CPU is in Cloudflare Logs cpuTime" };
+      console.log(JSON.stringify(result));
+      return Response.json(result);
+    }
+    if (u.pathname === "/run") {
+      if (request.method !== "GET")
+        return Response.json({ error:"GET only" }, { status:405 });
+      if (Date.now() - lastHttpRun < 5000)
+        return Response.json({ error:"spike rate guard, wait 5s" }, { status:429 });
+      lastHttpRun = Date.now();
+      const mode = ["base","alert","scanner","worst"].includes(u.searchParams.get("mode"))
+        ? u.searchParams.get("mode") : "base";
+      return Response.json(await run(mode, env, { nofetch: u.searchParams.get("nofetch") === "1" }));
+    }
+    return Response.json({ error:"not found", use:"GET /health" }, { status:404 });
   }
 };
