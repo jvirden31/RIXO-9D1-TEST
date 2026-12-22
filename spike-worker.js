@@ -212,23 +212,20 @@ function candlesPayload() { // built once per isolate; parse cost paid per run
   return candleJson;
 }
 
-function scannerMath() {
-  const all = JSON.parse(candlesPayload()); const out = {};
-  for (const [s, rows] of Object.entries(all)) {
-    const c = rows.map(r=>r.c);
-    const ema = (n) => { const k=2/(n+1); let e=c[0];
-      for (const x of c) e = x*k + e*(1-k); return e; };
-    let gains=0, losses=0;
-    for (let i=c.length-14;i<c.length;i++){ const d=c[i]-c[i-1];
-      if (d>0) gains+=d; else losses-=d; }
-    const rsi = losses ? 100 - 100/(1 + gains/losses) : 100;
-    let atr=0;
-    for (let i=rows.length-14;i<rows.length;i++)
-      atr += Math.max(rows[i].h-rows[i].l, Math.abs(rows[i].h-rows[i-1].c),
-        Math.abs(rows[i].l-rows[i-1].c));
-    out[s] = { ema20:+ema(20).toFixed(2), ema50:+ema(50).toFixed(2),
-      rsi:+rsi.toFixed(1), atr:+(atr/14).toFixed(4) };
-  }
+let candleBySymbol=null;
+function scannerMath(slot=0) {
+  // spike-3: split 6 symbols over 3 runs (2/run), single-pass indicators,
+  // parse only this run's symbols, reuse quotes already fetched for alerts.
+  if(!candleBySymbol){ const all=JSON.parse(candlesPayload());
+    candleBySymbol={}; for(const [s,rows] of Object.entries(all)) candleBySymbol[s]=JSON.stringify(rows); }
+  const syms=SYMBOLS.slice(0,6).slice((slot%3)*2,(slot%3)*2+2); const out={};
+  for(const s of syms){ const rows=JSON.parse(candleBySymbol[s]);
+    let e20=rows[0].c,e50=rows[0].c,g=0,l=0,atr=0; const k20=2/21,k50=2/51;
+    for(let i=0;i<rows.length;i++){ const c=rows[i].c;
+      e20=c*k20+e20*(1-k20); e50=c*k50+e50*(1-k50);
+      if(i>=rows.length-14&&i>0){ const d=c-rows[i-1].c; if(d>0)g+=d;else l-=d;
+        atr+=Math.max(rows[i].h-rows[i].l,Math.abs(rows[i].h-rows[i-1].c),Math.abs(rows[i].l-rows[i-1].c)); } }
+    out[s]={ema20:+e20.toFixed(2),ema50:+e50.toFixed(2),rsi:+(l?100-100/(1+g/l):100).toFixed(1),atr:+(atr/14).toFixed(4)}; }
   return out;
 }
 
@@ -363,11 +360,11 @@ async function run(mode, env, opts = {}) {
   }
   lap("d1Wall");
   let scan = null;
-  if (mode === "scanner" || mode === "worst") { scan = scannerMath(); lap("scanner"); }
+  if (mode === "scanner" || mode === "worst") { scan = scannerMath(opts.slot||0); lap("scanner"); }
   let pushBytes = 0;
   if (mode === "alert" || mode === "worst") {
     await vapidSign();
-    const n = mode === "worst" ? 2 : 1;
+    const n = 1; // alerts separated; worst = scan2 + 1 push
     for (let i=0;i<n;i++)
       pushBytes += (await pushEncrypt(JSON.stringify({
         title:"RIXO spike", body:"Critical: equity threshold reached. Open RIXO for details."
@@ -390,14 +387,14 @@ export default {
     const m = new Date(event.scheduledTime).getUTCMinutes();
     const mode = m % 30 === 0 ? "worst" : m % 15 === 0 ? "scanner"
       : m % 10 === 0 ? "alert" : "base";
-    ctx.waitUntil(run(mode, env));
+    ctx.waitUntil(run(mode, env, {slot: Math.floor(m/5)}));
   },
   async fetch(request, env) {
     const u = new URL(request.url);
     if (["/", "/health", "/status"].includes(u.pathname)) {
       if (request.method !== "GET")
         return Response.json({ error:"GET only" }, { status:405 });
-      return Response.json({ ok:true, spike:"rixo-cpu-spike", version:"spike-2",
+      return Response.json({ ok:true, spike:"rixo-cpu-spike", version:"spike-3-optimized",
         at: new Date().toISOString(),
         purpose:"throwaway 24h CPU test for 9D-2, delete after the report",
         cron:"*/5 * * * * (set in dashboard; fake upload + Watchtower checks)",
