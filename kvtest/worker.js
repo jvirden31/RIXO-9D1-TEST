@@ -23,7 +23,7 @@ const VAPID_PUB="BHVufo_Hyj9bFcxiWcDjxUK1OouVTEvG6B2T40nQ9ceQAybr2VL-AbxpRmGGCiR
 async function vapidJWT(aud){
   const key=await crypto.subtle.importKey("jwk",VAPID_JWK,{name:"ECDSA",namedCurve:"P-256"},false,["sign"]);
   const h=b64u(enc.encode(JSON.stringify({typ:"JWT",alg:"ES256"})));
-  const b=b64u(enc.encode(JSON.stringify({aud,exp:Math.floor(Date.now()/1000)+3600,sub:"mailto:test@example.invalid"})));
+  const b=b64u(enc.encode(JSON.stringify({aud,exp:Math.floor(Date.now()/1000)+3600,sub:"https://jvirden31.github.io"})));
   const sig=await crypto.subtle.sign({name:"ECDSA",hash:"SHA-256"},key,enc.encode(h+"."+b));
   return h+"."+b+"."+b64u(sig);
 }
