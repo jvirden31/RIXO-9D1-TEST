@@ -1,0 +1,11 @@
+name = "rixo-watchtower-test"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+[triggers]
+crons = ["*/5 * * * *"]
+[observability]
+enabled = true
+[[kv_namespaces]]
+binding = "KV"
+id = "5eeafb6bfcce4c47afb81ca7718f5489"
