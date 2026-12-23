@@ -19,7 +19,7 @@ async function writeGuard(env){ // protect 1000/day: soft cap 800
 }
 // VAPID test keys (throwaway, same spike keys)
 const VAPID_JWK={kty:"EC",crv:"P-256",x:"Z6Suk8Mqh5lCrjiRGi_zSvILm_KuCsEu15tQZ81LM6Q",y:"K9glkQ8Sd311qxKSjpkHZva8oEYJ8IPVnZtmvB5-OrU",d:"0zY9gQwy1TsNwXrx4kwJfg3zLoc-dx6Hk5WfoeeNJWk"};
-const VAPID_PUB="BHVufo_Hyj9bFcxiWcDjxUK1OouVTEvG6B2T40nQ9ceQAybr2VL-AbxpRmGGCiR9AkgeCO1j_sRv9loaGiYMVdQ";
+const VAPID_PUB="BGekrpPDKoeZQq44kRov80ryC5vyrgrBLtebUGfNSzOkK9glkQ8Sd311qxKSjpkHZva8oEYJ8IPVnZtmvB5-OrU";
 async function vapidJWT(aud){
   const key=await crypto.subtle.importKey("jwk",VAPID_JWK,{name:"ECDSA",namedCurve:"P-256"},false,["sign"]);
   const h=b64u(enc.encode(JSON.stringify({typ:"JWT",alg:"ES256"})));
