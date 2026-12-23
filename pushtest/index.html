@@ -1,0 +1,27 @@
+<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RIXO Push Test</title>
+<link rel="manifest" href="manifest.json">
+<body style="background:#09070f;color:#fff;font-family:sans-serif;padding:24px">
+<h2>RIXO Watchtower Push Test</h2><p id=s>Tap Enable. Add to Home Screen first if asked.</p>
+<button id=b style="background:#a855f7;color:#fff;border:0;padding:16px 24px;border-radius:12px;font-size:18px">Enable push test</button>
+<button id=t style="background:#333;color:#fff;border:0;padding:16px 24px;border-radius:12px;font-size:18px">Send test push</button>
+<script>
+const B='https://rixo-watchtower-test.jvirden31.workers.dev';let tok=localStorage.getItem('wt_tok');
+const s=document.getElementById('s');
+function b64(s){const p='='.repeat((4-s.length%4)%4);const r=atob((s+p).replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from(r,c=>c.charCodeAt(0))}
+document.getElementById('b').onclick=async()=>{try{
+ s.textContent='Registering...';
+ const reg=await navigator.serviceWorker.register('sw.js');
+ const perm=await Notification.requestPermission(); if(perm!=='granted'){s.textContent='Permission: '+perm;return}
+ const h=await (await fetch(B+'/health')).json();
+ const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(h.vapidPublicKey)});
+ if(!tok){const p=await (await fetch(B+'/pair/start',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();
+  const e=await (await fetch(B+'/pair/exchange',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pairingSecret:p.pairingSecret})})).json();
+  tok=e.token;localStorage.setItem('wt_tok',tok)}
+ const r=await fetch(B+'/push/register',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+tok},body:JSON.stringify(sub)});
+ s.textContent='Registered: '+r.status+'. Now tap Send test push.';
+}catch(e){s.textContent='Error: '+e.message}};
+document.getElementById('t').onclick=async()=>{s.textContent='Sending...';
+ const r=await fetch(B+'/push/test',{method:'POST',headers:{authorization:'Bearer '+tok},body:'{}'});
+ s.textContent='Provider response: '+r.status+' '+(await r.text())};
+</script></body>
