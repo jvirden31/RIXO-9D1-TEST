@@ -72,7 +72,8 @@ async function auth(env,req){
   if(d.expiresAt<Date.now())return null;
   return d;
 }
-const J=(o,s=200)=>Response.json(o,{status:s});
+const CORS={"access-control-allow-origin":"https://jvirden31.github.io","access-control-allow-headers":"content-type,authorization","access-control-allow-methods":"GET,POST,OPTIONS"};
+const J=(o,s=200)=>Response.json(o,{status:s,headers:CORS});
 export default{
  async scheduled(e,env,ctx){ops={r:0,w:0,d:0};
    // cron: staleness/quiet check only, no scanning. Read device index.
@@ -84,6 +85,7 @@ export default{
  async fetch(req,env){
   ops={r:0,w:0,d:0};
   const u=new URL(req.url);const path=u.pathname;
+  if(req.method==="OPTIONS")return new Response(null,{headers:CORS});
   const done=(workload,o,s=200)=>{console.log(JSON.stringify({workload,ops,status:s}));return J(o,s)};
   if(path==="/health")return done("health",{ok:true,worker:"rixo-watchtower-test",version:"kvtest-1",vapidPublicKey:VAPID_PUB,note:"isolated test, fake data, no read-back, no trading"});
   if(path==="/pair/start"&&req.method==="POST"){
