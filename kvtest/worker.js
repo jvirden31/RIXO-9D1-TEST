@@ -70,6 +70,7 @@ async function auth(env,req){
   const rec=await kvGet(env,"device:"+await sha(t));
   if(!rec)return null; const d=JSON.parse(rec);
   if(d.expiresAt<Date.now())return null;
+  if(await isRevoked(env,d.id))return null;
   return d;
 }
 const CORS={"access-control-allow-origin":"https://jvirden31.github.io","access-control-allow-headers":"content-type,authorization","access-control-allow-methods":"GET,POST,OPTIONS"};
@@ -87,7 +88,7 @@ export default{
   const u=new URL(req.url);const path=u.pathname;
   if(req.method==="OPTIONS")return new Response(null,{headers:CORS});
   const done=(workload,o,s=200)=>{console.log(JSON.stringify({workload,ops,status:s}));return J(o,s)};
-  if(path==="/health")return done("health",{ok:true,worker:"rixo-watchtower-test",version:"kvtest-1",vapidPublicKey:VAPID_PUB,note:"isolated test, fake data, no read-back, no trading"});
+  if(path==="/health")return done("health",{ok:true,worker:"rixo-watchtower-test",version:"kvtest-2-revocation",vapidPublicKey:VAPID_PUB,note:"isolated test, fake data, no read-back, no trading"});
   if(path==="/pair/start"&&req.method==="POST"){
     if(!await writeGuard(env))return done("pair",{error:"write guard"},429);
     const secret=rand();
@@ -101,7 +102,7 @@ export default{
     if(!await kvGet(env,k))return done("exchange",{error:"invalid or expired"},401);
     await kvDel(env,k);
     const old=await kvGet(env,"index");
-    if(old){await kvDel(env,"device:"+old);await kvDel(env,"snapshot:"+old);await kvDel(env,"push:"+old);await kvDel(env,"alerts:"+old)}
+    if(old){await revoke(env,old);await kvDel(env,"device:"+old);await kvDel(env,"snapshot:"+old);await kvDel(env,"push:"+old);await kvDel(env,"alerts:"+old)}
     const token=rand();const id=await sha(token);
     const dev={id,paused:false,expiresAt:Date.now()+90*864e5,lastSnapshotAt:0};
     await kvPut(env,"device:"+id,JSON.stringify(dev));
@@ -148,6 +149,7 @@ export default{
   if(path==="/pause"&&req.method==="POST"){dev.paused=true;await kvPut(env,"device:"+dev.id,JSON.stringify(dev));return done("pause",{ok:true,paused:true})}
   if(path==="/resume"&&req.method==="POST"){dev.paused=false;await kvPut(env,"device:"+dev.id,JSON.stringify(dev));return done("resume",{ok:true,paused:false})}
   if(path==="/delete"&&req.method==="POST"){
+    await revoke(env,dev.id);
     await kvDel(env,"device:"+dev.id);await kvDel(env,"snapshot:"+dev.id);
     await kvDel(env,"push:"+dev.id);await kvDel(env,"alerts:"+dev.id);await kvDel(env,"index");
     return done("delete",{ok:true,deleted:true});
@@ -155,3 +157,21 @@ export default{
   return done("not-found",{error:"not found"},404); // no read-back route exists
  }
 };
+
+export class Revocation{
+ constructor(state){this.state=state}
+ async fetch(req){
+  const u=new URL(req.url);
+  if(u.pathname==="/revoke"){await this.state.storage.put("revoked",Date.now());return Response.json({revoked:true})}
+  const r=await this.state.storage.get("revoked");
+  return Response.json({revoked:!!r});
+ }
+}
+async function isRevoked(env,id){
+ const stub=env.REVOCATION.get(env.REVOCATION.idFromName(id));
+ const r=await stub.fetch("https://revocation/check");const j=await r.json();return j.revoked;
+}
+async function revoke(env,id){
+ const stub=env.REVOCATION.get(env.REVOCATION.idFromName(id));
+ await stub.fetch("https://revocation/revoke",{method:"POST"});
+}
