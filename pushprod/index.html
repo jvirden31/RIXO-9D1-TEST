@@ -1,0 +1,27 @@
+<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RIXO Push Test</title><link rel="manifest" href="manifest.json">
+<body style="background:#09070f;color:#fff;font-family:sans-serif;padding:24px">
+<h2>RIXO Watchtower Push Test</h2><p id=s>Loading...</p>
+<button id=b style="background:#a855f7;color:#fff;border:0;padding:16px 24px;border-radius:12px;font-size:18px">Enable push test</button>
+<button id=t style="background:#333;color:#fff;border:0;padding:16px 24px;border-radius:12px;font-size:18px">Send test push</button>
+<script>
+const B='https://rixo-watchtower.jvirden31.workers.dev';let tok=localStorage.getItem('wt_prod');
+const s=document.getElementById('s');
+const standalone=window.matchMedia('(display-mode: standalone)').matches||navigator.standalone;
+s.textContent=standalone?'Installed app detected. Tap Enable.':'NOT installed: Share > Add to Home Screen, open that icon.';
+function b64(x){const p='='.repeat((4-x.length%4)%4);const r=atob((x+p).replace(/-/g,'+').replace(/_/g,'/'));return Uint8Array.from(r,c=>c.charCodeAt(0))}
+document.getElementById('b').onclick=async()=>{try{
+ const reg=await navigator.serviceWorker.register('sw.js');
+ const perm=await Notification.requestPermission();if(perm!=='granted'){s.textContent='Permission: '+perm;return}
+ const h=await (await fetch(B+'/health')).json();
+ const old=await reg.pushManager.getSubscription();if(old)await old.unsubscribe();
+ const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(h.vapidPublicKey)});
+ if(!tok){const p=await (await fetch(B+'/pair/start',{method:'POST',headers:{'content-type':'application/json'},body:'{}'})).json();
+  const e=await (await fetch(B+'/pair/exchange',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({pairingSecret:p.pairingSecret})})).json();
+  tok=e.token;localStorage.setItem('wt_prod',tok)}
+ const r=await fetch(B+'/push/register',{method:'POST',headers:{'content-type':'application/json',authorization:'Bearer '+tok},body:JSON.stringify(sub)});
+ s.textContent='Registered: '+r.status+'. Tap Send test push.';
+}catch(e){s.textContent='Error: '+e.message}};
+document.getElementById('t').onclick=async()=>{const r=await fetch(B+'/push/test',{method:'POST',headers:{authorization:'Bearer '+tok},body:'{}'});
+ s.textContent='Provider: '+r.status+' '+(await r.text())};
+</script></body>
