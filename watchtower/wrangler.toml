@@ -1,0 +1,17 @@
+name = "rixo-watchtower"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+[triggers]
+crons = ["*/5 * * * *"]
+[observability]
+enabled = true
+[[kv_namespaces]]
+binding = "KV"
+id = "a64e05c7bd174307a53cf261c3c40b2f"
+[[durable_objects.bindings]]
+name = "REVOCATION"
+class_name = "Revocation"
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Revocation"]
