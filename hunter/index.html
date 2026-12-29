@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RIXO Hunter TEST</title>
+<style>
+body{background:#09070f;color:#e9e4f5;font-family:-apple-system,system-ui,sans-serif;margin:0;padding:16px}
+.banner{background:#facc15;color:#111;font-weight:800;text-align:center;padding:12px;border-radius:10px;position:sticky;top:8px}
+h1{color:#c084fc;font-size:22px}.card{background:#171126;border:1px solid #a855f7;border-radius:12px;padding:14px;margin:12px 0}
+button{background:#a855f7;color:#fff;border:0;border-radius:10px;padding:12px 16px;font-weight:700;margin:4px 4px 4px 0}
+.muted{color:#b8aed0}.strong{color:#4ade80;font-weight:800}.dev{color:#facc15;font-weight:700}
+small{color:#b8aed0}li{margin:3px 0}
+</style></head><body>
+<div class="banner">⚠️ TEST BUILD — Opportunity Finder test only. PROPOSAL — NOT AN ORDER. No orders can be submitted here.</div>
+<h1>RIXO Hunter TEST</h1>
+<p class="muted">Blank test account $300. Universe AAPL NVDA TSLA SPY BTC ETH EUR/USD. Options excluded.
+Score ranks evidence, not probability of profit. Strong ≥80 may push (live data only); Developing in-app only.
+EUR/USD max score 85 (no genuine volume).</p>
+<div class="card"><b>Status</b><div id="status">Loading…</div>
+<button id="refresh">Refresh</button>
+<button id="pushBtn">Enable test push</button>
+<button id="pushTest">Send test push</button>
+<div id="pushStatus" class="muted"></div></div>
+<div id="setups"></div>
+<script>
+const API="https://rixo-hunter-test.jvirden31.workers.dev";
+const $=id=>document.getElementById(id);
+function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+async function load(){
+  try{
+    const h=await (await fetch(API+"/health")).json();
+    const s=await (await fetch(API+"/state")).json();
+    $("status").innerHTML="Worker "+esc(h.version)+" · quiet hours: "+(s.quiet?"ON (10 PM–8 AM)":"off")+
+      " · push registered: "+(s.pushRegistered?"yes":"no")+
+      "<br>Live secrets present — Finnhub: "+(h.secretsPresent.finnhub?"yes":"NO (fixture data, labelled)")+
+      " · Twelve Data: "+(h.secretsPresent.twelve?"yes":"NO (fixture data, labelled)")+
+      "<br><small>Quota today: "+esc(JSON.stringify(s.quota))+" · Layers: "+esc(JSON.stringify(s.layers))+"</small>";
+    const list=s.setups||[];
+    $("setups").innerHTML=list.length?list.map(x=>card(x)).join(""):
+      '<div class="card">No setups scored yet. Separated quote/candle/alert layers run on cron; check back shortly.</div>';
+  }catch(e){
+    $("status").textContent="Test Worker unreachable — not deployed yet or offline. Production RIXO is unaffected.";
+    $("setups").innerHTML="";
+  }
+}
+function card(x){
+  if(!x.ok)return '<div class="card"><b>'+esc(x.symbol)+'</b> — no setup<br><small>'+esc((x.rejects||[]).join("; "))+"</small></div>";
+  const cls=x.strong?"strong":"dev", label=x.strong?"STRONG":"Developing (in-app only, no push)";
+  return '<div class="card"><span class="'+cls+'">'+esc(x.symbol)+" "+label+" · Score "+x.score+"/"+x.maxScore+"</span>"+
+   "<br>Price "+esc(x.price)+" · source "+esc(x.source)+(x.live?" · LIVE":" · TEST/FIXTURE DATA — not live")+
+   "<br><small>Quote "+new Date(x.quoteAt).toLocaleString()+" · age "+esc(x.fresh.ageSec)+"s · "+esc(x.fresh.label)+
+   " · Candle "+new Date(x.candleAt).toLocaleString()+"</small>"+
+   "<br>Entry zone "+esc(x.entryZone.join(" – "))+" · Stop "+esc(x.stop)+" · Targets 2R "+esc(x.target1)+" / 3R "+esc(x.target2)+
+   "<br>R:R after fees "+esc(x.rrAfterFees)+":1 · Qty "+esc(x.qty)+" · Position $"+esc(x.positionValue)+" · Max risk $"+esc(x.maxRisk)+
+   "<br><small>Parts trend "+x.parts.trend+"/25 · momentum "+x.parts.momentum+"/20 · volume "+x.parts.volume+"/15 · entry "+x.parts.entry+"/15 · R:R "+x.parts.rr+"/15 · context "+x.parts.context+"/10</small>"+
+   "<br><b>Evidence</b><ul>"+x.evidence.map(e=>"<li>"+esc(e)+"</li>").join("")+"</ul>"+
+   "<b>Conflicting</b><ul>"+x.conflicts.map(e=>"<li>"+esc(e)+"</li>").join("")+"</ul>"+
+   (x.avoid.length?"<b>Reasons to avoid</b><ul>"+x.avoid.map(e=>"<li>"+esc(e)+"</li>").join("")+"</ul>":"")+
+   "<b>"+esc(x.wording)+"</b> · "+esc(x.note)+"</div>";
+}
+$("refresh").onclick=load;
+$("pushBtn").onclick=async()=>{
+  try{
+    const reg=await navigator.serviceWorker.register("./sw.js");
+    const perm=await Notification.requestPermission();
+    if(perm!=="granted"){$("pushStatus").textContent="Notification permission: "+perm;return}
+    const h=await (await fetch(API+"/health")).json();
+    const key=Uint8Array.from(atob(h.vapidPublicKey.replace(/-/g,"+").replace(/_/g,"/")+"=".repeat((4-h.vapidPublicKey.length%4)%4)),c=>c.charCodeAt(0));
+    const old=await reg.pushManager.getSubscription(); if(old)await old.unsubscribe();
+    const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
+    const r=await fetch(API+"/push/register",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(sub)});
+    $("pushStatus").textContent="Push register: "+r.status+" (separate test subscription; no lock-screen dollars)";
+    load();
+  }catch(e){$("pushStatus").textContent="Push error: "+e.message+" — on iPhone, Add to Home Screen first, then open from icon."}
+};
+$("pushTest").onclick=async()=>{
+  try{const r=await fetch(API+"/push/test",{method:"POST"});const j=await r.json();
+    $("pushStatus").textContent="Test push provider status: "+(j.providerStatus??j.error)+" (accepted ≠ delivered)";
+  }catch(e){$("pushStatus").textContent="Test push error: "+e.message}
+};
+load();
+</script></body></html>
