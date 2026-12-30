@@ -3,7 +3,7 @@ main = "worker.js"
 compatibility_date = "2026-11-01"
 workers_dev = true
 [triggers]
-crons = ["*/2 * * * *"]
+crons = ["*/1 * * * *"]
 [observability]
 enabled = true
 [[durable_objects.bindings]]

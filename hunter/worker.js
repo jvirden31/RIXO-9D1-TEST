@@ -7,13 +7,13 @@
 // providers only. Stocks/forex live only if test Worker secrets
 // FINNHUB_API_KEY / TWELVE_DATA_API_KEY are set by Hbk in the dashboard;
 // otherwise labelled fixture data, never shown as live, never pushed.
-const VERSION = "hunter-test-2";
-export const SETUP_TTL_MS = 20*60*1000; // stored setup expiry; alert layer must send within this or not at all
+const VERSION = "hunter-test-3";
+export const SETUP_TTL_MS = 10*60*1000; // stored setup expiry; alert slots every 8 min, send within 10 min of evaluation or not at all
 export const SYMBOLS = ["AAPL", "NVDA", "TSLA", "SPY", "BTC", "ETH", "EUR/USD"];
 export const WEIGHTS = { trend: 25, momentum: 20, volume: 15, entry: 15, rr: 15, context: 10 };
 export const RISK = { riskPct: 0.5, dailyLossPct: 1, maxPosition: 150, minRR: 2,
   testEquity: 300, testBuyingPower: 300, feePct: 0.1, slippagePct: 0.05 };
-export const QUOTA_CAPS = { twelvePerDay: 100, finnhubPerDay: 500, krakenPerDay: 1000 };
+export const QUOTA_CAPS = { twelvePerDay: 250, finnhubPerDay: 500, krakenPerDay: 1000 };
 const enc = new TextEncoder();
 const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const ub64 = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
@@ -312,9 +312,12 @@ function quotaHit(state, provider, now) {
   state.quota[day][provider] = (state.quota[day][provider] || 0) + 1;
   return false;
 }
-export function layerForMinute(minute) { // cron */2; exactly one layer per invocation
+export function layerForMinute(minute) { // cron */1; exactly one layer per invocation
+  // 8-minute cycle: 7 quote minutes (one symbol each) + 1 alert minute,
+  // so a Strong setup is alert-checked 1-8 min after fresh evaluation.
+  // Candle layer hourly at minute 0. Layers never combined.
   if (minute === 0) return "candle";
-  if ([16, 32, 48].includes(minute)) return "alert";
+  if (minute % 8 === 7) return "alert";
   return "quote";
 }
 export function symbolForTick(tick) { return SYMBOLS[tick % SYMBOLS.length]; }
@@ -408,7 +411,7 @@ export default {
   async scheduled(event, env, ctx) {
     const d = new Date(event.scheduledTime);
     const layer = layerForMinute(d.getUTCMinutes());
-    const tick = Math.floor(event.scheduledTime / 120000);
+    const tick = Math.floor(event.scheduledTime / 60000);
     const symbol = layer === "alert" ? null : symbolForTick(tick);
     ctx.waitUntil(runLayer(env, layer, symbol));
   },
