@@ -56,7 +56,7 @@ function card(x){
   return '<div class="card"><span class="'+cls+'">'+esc(x.symbol)+" "+label+" · Score "+x.score+"/"+x.maxScore+"</span>"+
    "<br>Price "+esc(x.price)+" · source "+esc(x.source)+(x.live?" · LIVE":" · TEST/FIXTURE DATA — not live")+
    "<br><small>Quote "+new Date(x.quoteAt).toLocaleString()+" · age "+esc(x.fresh.ageSec)+"s · "+esc(x.fresh.label)+
-   " · Candle "+new Date(x.candleAt).toLocaleString()+"</small>"+timing(x)+
+   " · Candles "+esc(x.candleSource||"unknown")+(x.candleGenuine?" genuine":" NOT genuine — Strong blocked")+" · last "+new Date(x.candleAt).toLocaleString()+"</small>"+timing(x)+
    "<br>Entry zone "+esc(x.entryZone.join(" – "))+" · Stop "+esc(x.stop)+" · Targets 2R "+esc(x.target1)+" / 3R "+esc(x.target2)+
    "<br>R:R after fees "+esc(x.rrAfterFees)+":1 · Qty "+esc(x.qty)+" · Position $"+esc(x.positionValue)+" · Max risk $"+esc(x.maxRisk)+
    "<br><small>Parts trend "+x.parts.trend+"/25 · momentum "+x.parts.momentum+"/20 · volume "+x.parts.volume+"/15 · entry "+x.parts.entry+"/15 · R:R "+x.parts.rr+"/15 · context "+x.parts.context+"/10</small>"+
