@@ -7,7 +7,7 @@
 // providers only. Stocks/forex live only if test Worker secrets
 // FINNHUB_API_KEY / TWELVE_DATA_API_KEY are set by Hbk in the dashboard;
 // otherwise labelled fixture data, never shown as live, never pushed.
-const VERSION = "hunter-test-6";
+const VERSION = "hunter-test-7";
 export const SETUP_TTL_MS = 10*60*1000; // stored setup expiry; alert slots every 8 min, send within 10 min of evaluation or not at all
 export const SYMBOLS = ["AAPL", "NVDA", "TSLA", "SPY", "BTC", "ETH", "EUR/USD"];
 export const WEIGHTS = { trend: 25, momentum: 20, volume: 15, entry: 15, rr: 15, context: 10 };
@@ -60,6 +60,34 @@ export function aggregate(candles, factor) { // genuine aggregation, gaps unfill
   return out;
 }
 
+export function validateCandle(c) {
+  if (!c || !Number.isFinite(c.t) || c.t <= 0) return false;
+  const { o, h, l, c: close } = c;
+  if (![o,h,l,close].every(v => Number.isFinite(v) && v > 0)) return false;
+  if (h < Math.max(o, close, l) || l > Math.min(o, close, h)) return false;
+  if (c.v != null && (!Number.isFinite(c.v) || c.v < 0)) return false;
+  return true;
+}
+export function validateCandles(candles) {
+  const valid = [], seen = new Set(); let rejected = 0;
+  for (const c of candles || []) {
+    if (!validateCandle(c) || seen.has(c.t)) { rejected++; continue; }
+    seen.add(c.t); valid.push(c);
+  }
+  valid.sort((a,b)=>a.t-b.t);
+  return { candles: valid, rejected, genuine: valid.length >= 55 };
+}
+export function parseTwelveCandles(values, symbol) {
+  const raw = (values || []).slice().reverse().map(v => ({
+    t: Date.parse(String(v?.datetime ?? "").replace(" ","T") + "Z"),
+    o: v?.open == null || v.open === "" ? NaN : Number(v.open),
+    h: v?.high == null || v.high === "" ? NaN : Number(v.high),
+    l: v?.low == null || v.low === "" ? NaN : Number(v.low),
+    c: v?.close == null || v.close === "" ? NaN : Number(v.close),
+    v: symbol === "EUR/USD" ? null : (v?.volume == null || v.volume === "" ? null : Number(v.volume)) }));
+  return validateCandles(raw);
+}
+
 // ---------- freshness / quiet hours ----------
 export function freshness(symbol, quoteAt, now) {
   if (!quoteAt || !isFinite(quoteAt)) return { ok: false, reason: "missing timestamp", ageSec: null };
@@ -94,6 +122,7 @@ export function scoreSetup(input) {
   const fresh = freshness(symbol, quote?.at, now);
   if (quote?.live && !fresh.ok) rejects.push("stale/missing quote: " + (fresh.reason || fresh.ageSec + "s old"));
   if (!candles || candles.length < 55) rejects.push("insufficient genuine candles");
+  else if (!candles.every(validateCandle)) rejects.push("invalid candle data (OHLC/timestamp validation failed)");
   if (dailyLossUsedPct >= RISK.dailyLossPct) rejects.push("daily loss limit reached");
   if (rejects.length) return { symbol, ok: false, rejects, score: 0, parts, evidence, conflicts, avoid, fresh, evaluatedAt: now, quoteAt: quote?.at ?? null, quoteAgeAtEvalSec: fresh.ageSec, source: quote?.source || null, live: !!quote?.live, price: quote?.price ?? null, candleSource, candleGenuine, expiresAt: now + SETUP_TTL_MS };
   const closes = candles.map(c => c.c);
@@ -102,7 +131,7 @@ export function scoreSetup(input) {
   const h4 = aggregate(candles, 4), h4closes = h4.map(c => c.c);
   const e20h4 = ema(h4closes, 20);
   const r = rsi(closes), a = atr(candles);
-  if (e20 == null || e50 == null || r == null || a == null || a <= 0)
+  if (![e20,e50,r,a].every(Number.isFinite) || (e20h4 != null && !Number.isFinite(e20h4)) || a <= 0)
     return { symbol, ok: false, rejects: ["indicator data missing"], score: 0, parts, evidence, conflicts, avoid, fresh, evaluatedAt: now, quoteAt: quote.at, quoteAgeAtEvalSec: fresh.ageSec, source: quote.source, live: !!quote.live, price, candleSource, candleGenuine, expiresAt: now + SETUP_TTL_MS };
   // Trend 25
   if (price > e20) { parts.trend += 8; evidence.push("price above 1h EMA20"); } else conflicts.push("price below 1h EMA20");
@@ -264,16 +293,15 @@ export async function providerCandles(env, symbol, fetchFn = fetch, now = Date.n
     const pair = symbol === "BTC" ? "XBTUSD" : "ETHUSD";
     const j = await fetchJson(fetchFn, "https://api.kraken.com/0/public/OHLC?pair=" + pair + "&interval=60");
     const rows = Object.values(j.result || {}).find(v => Array.isArray(v)) || [];
-    const candles = rows.map(r => ({ t: r[0] * 1000, o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[6] }));
-    return { candles, provider: "kraken", source: "Kraken", genuine: true };
+    const parsed = validateCandles(rows.map(r => ({ t: Number(r[0]) * 1000, o: +r[1], h: +r[2], l: +r[3], c: +r[4], v: +r[6] })));
+    return { candles: parsed.candles, rejected: parsed.rejected, provider: "kraken", source: "Kraken", genuine: parsed.genuine };
   }
   if (!env.TWELVE_DATA_API_KEY) return { candles: fixtureData(symbol, now).candles, provider: "fixture", source: "fixture-test", genuine: false, missingSecret: "TWELVE_DATA_API_KEY" };
   const sym = encodeURIComponent(symbol);
   const j = await fetchJson(fetchFn, "https://api.twelvedata.com/time_series?symbol=" + sym + "&interval=1h&outputsize=120&timezone=UTC&apikey=" + env.TWELVE_DATA_API_KEY);
-  const candles = (j.values || []).slice().reverse().map(v => ({
-    t: Date.parse(String(v.datetime).replace(" ","T")+"Z"), // timezone=UTC requested explicitly o: +v.open, h: +v.high, l: +v.low, c: +v.close,
-    v: symbol === "EUR/USD" ? null : (v.volume != null ? +v.volume : null) }));
-  return { candles, provider: "twelve", source: "Twelve Data", genuine: candles.length >= 55 };
+  if (j.status === "error" || j.code) throw new Error("Twelve Data error " + (j.code || j.status));
+  const parsed = parseTwelveCandles(j.values, symbol); // timezone=UTC requested explicitly
+  return { candles: parsed.candles, rejected: parsed.rejected, provider: "twelve", source: "Twelve Data", genuine: parsed.genuine };
 }
 
 // ---------- push (separate test subscription, VAPID in test DO) ----------
@@ -384,7 +412,9 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
       }
     } else if (layer === "candle") {
       state.candleMeta = state.candleMeta || {};
-      const cm = state.candleMeta[symbol];
+      let cm = state.candleMeta[symbol];
+      const storedValid = validateCandles(state.candles[symbol] || []);
+      if (cm?.genuine && !storedValid.genuine) { cm = { ...cm, genuine: false, invalidStored: true }; state.candleMeta[symbol] = cm; log.invalidStoredCandles = true; }
       if (!marketOpen(symbol, new Date(now)) && symbol !== "BTC" && symbol !== "ETH" && cm?.genuine) {
         log.skipped = "market closed, genuine candles retained";
       } else if (cm?.genuine && now - cm.fetchedAt < 55*60*1000 && cm.lastCandleAt <= now + 5*60*1000 && now - cm.lastCandleAt < 3*3600*1000) {
@@ -396,9 +426,9 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
         else { state.candles[symbol] = res.candles.slice(-120); log.provider = res.provider;
           log.candles = res.candles.length; log.missingSecret = res.missingSecret || null;
           state.candleMeta[symbol] = { source: res.source, provider: res.provider, genuine: !!res.genuine,
-            fetchedAt: now, count: state.candles[symbol].length,
+            rejected: res.rejected || 0, fetchedAt: now, count: state.candles[symbol].length,
             lastCandleAt: state.candles[symbol].at(-1)?.t ?? null };
-          log.candleSource = res.source; log.candleGenuine = !!res.genuine; }
+          log.candleSource = res.source; log.candleGenuine = !!res.genuine; log.rejectedCandles = res.rejected || 0; }
       }
     } else if (layer === "alert") {
       // Alert decision only on setups stored at fresh-quote evaluation.
