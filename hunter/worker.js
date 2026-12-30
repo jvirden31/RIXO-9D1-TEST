@@ -7,7 +7,7 @@
 // providers only. Stocks/forex live only if test Worker secrets
 // FINNHUB_API_KEY / TWELVE_DATA_API_KEY are set by Hbk in the dashboard;
 // otherwise labelled fixture data, never shown as live, never pushed.
-const VERSION = "hunter-test-5";
+const VERSION = "hunter-test-6";
 export const SETUP_TTL_MS = 10*60*1000; // stored setup expiry; alert slots every 8 min, send within 10 min of evaluation or not at all
 export const SYMBOLS = ["AAPL", "NVDA", "TSLA", "SPY", "BTC", "ETH", "EUR/USD"];
 export const WEIGHTS = { trend: 25, momentum: 20, volume: 15, entry: 15, rr: 15, context: 10 };
@@ -269,9 +269,9 @@ export async function providerCandles(env, symbol, fetchFn = fetch, now = Date.n
   }
   if (!env.TWELVE_DATA_API_KEY) return { candles: fixtureData(symbol, now).candles, provider: "fixture", source: "fixture-test", genuine: false, missingSecret: "TWELVE_DATA_API_KEY" };
   const sym = encodeURIComponent(symbol);
-  const j = await fetchJson(fetchFn, "https://api.twelvedata.com/time_series?symbol=" + sym + "&interval=1h&outputsize=120&apikey=" + env.TWELVE_DATA_API_KEY);
+  const j = await fetchJson(fetchFn, "https://api.twelvedata.com/time_series?symbol=" + sym + "&interval=1h&outputsize=120&timezone=UTC&apikey=" + env.TWELVE_DATA_API_KEY);
   const candles = (j.values || []).slice().reverse().map(v => ({
-    t: twelveTimeToUtcMs(v.datetime), o: +v.open, h: +v.high, l: +v.low, c: +v.close,
+    t: Date.parse(String(v.datetime).replace(" ","T")+"Z"), // timezone=UTC requested explicitly o: +v.open, h: +v.high, l: +v.low, c: +v.close,
     v: symbol === "EUR/USD" ? null : (v.volume != null ? +v.volume : null) }));
   return { candles, provider: "twelve", source: "Twelve Data", genuine: candles.length >= 55 };
 }
