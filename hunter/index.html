@@ -42,13 +42,21 @@ async function load(){
     $("setups").innerHTML="";
   }
 }
+function timing(x){
+  const ageNow=x.quoteAt?Math.round((Date.now()-x.quoteAt)/1000):null;
+  const expired=x.expiresAt&&Date.now()>x.expiresAt;
+  return "<br><small>Evaluated "+(x.evaluatedAt?new Date(x.evaluatedAt).toLocaleString():"unknown")+
+   " · quote age at evaluation "+esc(x.quoteAgeAtEvalSec??x.fresh?.ageSec??"?")+"s"+
+   " · quote age now "+esc(ageNow??"?")+"s (stored quote, not fresh now)"+
+   " · expires "+(x.expiresAt?new Date(x.expiresAt).toLocaleString():"unknown")+(expired?" · EXPIRED — will not push":"")+"</small>";
+}
 function card(x){
-  if(!x.ok)return '<div class="card"><b>'+esc(x.symbol)+'</b> — no setup<br><small>'+esc((x.rejects||[]).join("; "))+"</small></div>";
+  if(!x.ok)return '<div class="card"><b>'+esc(x.symbol)+'</b> — no setup'+timing(x)+'<br><small>'+esc((x.rejects||[]).join("; "))+"</small></div>";
   const cls=x.strong?"strong":"dev", label=x.strong?"STRONG":"Developing (in-app only, no push)";
   return '<div class="card"><span class="'+cls+'">'+esc(x.symbol)+" "+label+" · Score "+x.score+"/"+x.maxScore+"</span>"+
    "<br>Price "+esc(x.price)+" · source "+esc(x.source)+(x.live?" · LIVE":" · TEST/FIXTURE DATA — not live")+
    "<br><small>Quote "+new Date(x.quoteAt).toLocaleString()+" · age "+esc(x.fresh.ageSec)+"s · "+esc(x.fresh.label)+
-   " · Candle "+new Date(x.candleAt).toLocaleString()+"</small>"+
+   " · Candle "+new Date(x.candleAt).toLocaleString()+"</small>"+timing(x)+
    "<br>Entry zone "+esc(x.entryZone.join(" – "))+" · Stop "+esc(x.stop)+" · Targets 2R "+esc(x.target1)+" / 3R "+esc(x.target2)+
    "<br>R:R after fees "+esc(x.rrAfterFees)+":1 · Qty "+esc(x.qty)+" · Position $"+esc(x.positionValue)+" · Max risk $"+esc(x.maxRisk)+
    "<br><small>Parts trend "+x.parts.trend+"/25 · momentum "+x.parts.momentum+"/20 · volume "+x.parts.volume+"/15 · entry "+x.parts.entry+"/15 · R:R "+x.parts.rr+"/15 · context "+x.parts.context+"/10</small>"+

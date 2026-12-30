@@ -7,7 +7,8 @@
 // providers only. Stocks/forex live only if test Worker secrets
 // FINNHUB_API_KEY / TWELVE_DATA_API_KEY are set by Hbk in the dashboard;
 // otherwise labelled fixture data, never shown as live, never pushed.
-const VERSION = "hunter-test-1";
+const VERSION = "hunter-test-2";
+export const SETUP_TTL_MS = 20*60*1000; // stored setup expiry; alert layer must send within this or not at all
 export const SYMBOLS = ["AAPL", "NVDA", "TSLA", "SPY", "BTC", "ETH", "EUR/USD"];
 export const WEIGHTS = { trend: 25, momentum: 20, volume: 15, entry: 15, rr: 15, context: 10 };
 export const RISK = { riskPct: 0.5, dailyLossPct: 1, maxPosition: 150, minRR: 2,
@@ -94,7 +95,7 @@ export function scoreSetup(input) {
   if (quote?.live && !fresh.ok) rejects.push("stale/missing quote: " + (fresh.reason || fresh.ageSec + "s old"));
   if (!candles || candles.length < 55) rejects.push("insufficient genuine candles");
   if (dailyLossUsedPct >= RISK.dailyLossPct) rejects.push("daily loss limit reached");
-  if (rejects.length) return { symbol, ok: false, rejects, score: 0, parts, evidence, conflicts, avoid, fresh };
+  if (rejects.length) return { symbol, ok: false, rejects, score: 0, parts, evidence, conflicts, avoid, fresh, evaluatedAt: now, quoteAt: quote?.at ?? null, quoteAgeAtEvalSec: fresh.ageSec, source: quote?.source || null, live: !!quote?.live, price: quote?.price ?? null, expiresAt: now + SETUP_TTL_MS };
   const closes = candles.map(c => c.c);
   const price = quote.price;
   const e20 = ema(closes, 20), e50 = ema(closes, 50);
@@ -102,7 +103,7 @@ export function scoreSetup(input) {
   const e20h4 = ema(h4closes, 20);
   const r = rsi(closes), a = atr(candles);
   if (e20 == null || e50 == null || r == null || a == null || a <= 0)
-    return { symbol, ok: false, rejects: ["indicator data missing"], score: 0, parts, evidence, conflicts, avoid, fresh };
+    return { symbol, ok: false, rejects: ["indicator data missing"], score: 0, parts, evidence, conflicts, avoid, fresh, evaluatedAt: now, quoteAt: quote.at, quoteAgeAtEvalSec: fresh.ageSec, source: quote.source, live: !!quote.live, price, expiresAt: now + SETUP_TTL_MS };
   // Trend 25
   if (price > e20) { parts.trend += 8; evidence.push("price above 1h EMA20"); } else conflicts.push("price below 1h EMA20");
   if (e20 > e50) { parts.trend += 9; evidence.push("1h EMA20 above EMA50"); } else conflicts.push("1h EMA20 below EMA50");
@@ -186,13 +187,14 @@ export function scoreSetup(input) {
     qty: Math.round(qty * 10000) / 10000, positionValue: round2(positionValue),
     maxRisk: round2(qty * netRisk), rsi: round2(r), atr: round2(a),
     wording: "PROPOSAL — NOT AN ORDER", note: "Score ranks evidence; not a probability of profit.",
-    expiresAt: quote.at + 60 * 60 * 1000 };
+    evaluatedAt: now, quoteAgeAtEvalSec: fresh.ageSec, expiresAt: now + SETUP_TTL_MS };
 }
 
 // ---------- dedupe / cooldown / alert decision ----------
 export function alertDecision(setup, alertLog, now, opts = {}) {
   if (!setup?.ok || !setup.strong) return { send: false, reason: "not Strong" };
   if (!setup.live) return { send: false, reason: "fixture/test data never pushes" };
+  if (!setup.evaluatedAt || !setup.fresh?.ok) return { send: false, reason: "quote was not fresh at evaluation" };
   if (now > setup.expiresAt) return { send: false, reason: "expired" };
   if (quietNow(new Date(now), opts.tz)) return { send: false, reason: "quiet hours — held alert expires, no morning burst", heldExpired: true };
   const key = setup.symbol + "|" + setup.direction + "|" + Math.round(setup.entryZone[0] * 100) + "|" + Math.floor(setup.score / 5);
@@ -334,6 +336,13 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
           state.quotes[symbol] = res.quote; log.provider = res.provider;
           log.live = res.quote.live; log.missingSecret = res.missingSecret || null;
           if (res.candles) state.candles[symbol] = res.candles.slice(-120);
+          // Evaluate THIS symbol now, while its quote is fresh, using stored
+          // candles. Alert layer later only sends stored Strong setups.
+          const setup = scoreSetup({ symbol, quote: res.quote, candles: state.candles[symbol] || [], now });
+          state.setups = [...(state.setups || []).filter(x => x.symbol !== symbol), setup];
+          log.evaluated = symbol; log.setupOk = setup.ok; log.strong = !!setup.strong;
+          log.score = setup.score; log.quoteAgeAtEvalSec = setup.quoteAgeAtEvalSec;
+          log.rejects = setup.rejects || [];
         }
       }
     } else if (layer === "candle") {
@@ -342,15 +351,11 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
       else { state.candles[symbol] = res.candles.slice(-120); log.provider = res.provider;
         log.candles = res.candles.length; log.missingSecret = res.missingSecret || null; }
     } else if (layer === "alert") {
-      // Scoring + alert decision only; no provider fetch in this invocation.
-      const setups = [];
-      for (const sym of SYMBOLS) {
-        const q = state.quotes[sym], c = state.candles[sym];
-        if (!q || !c) continue;
-        setups.push(scoreSetup({ symbol: sym, quote: q, candles: c, now }));
-      }
-      state.setups = setups;
-      log.scored = setups.length;
+      // Alert decision only on setups stored at fresh-quote evaluation.
+      // No provider fetch, no re-scoring stale stored quotes here.
+      const setups = state.setups || [];
+      log.stored = setups.length;
+      log.expired = setups.filter(s => s.strong && now > s.expiresAt).length;
       log.strong = setups.filter(s => s.strong).map(s => s.symbol);
       for (const s of setups) {
         const d = alertDecision(s, state.alertLog, now);
