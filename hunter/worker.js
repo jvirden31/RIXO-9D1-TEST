@@ -7,7 +7,7 @@
 // providers only. Stocks/forex live only if test Worker secrets
 // FINNHUB_API_KEY / TWELVE_DATA_API_KEY are set by Hbk in the dashboard;
 // otherwise labelled fixture data, never shown as live, never pushed.
-const VERSION = "hunter-test-4";
+const VERSION = "hunter-test-5";
 export const SETUP_TTL_MS = 10*60*1000; // stored setup expiry; alert slots every 8 min, send within 10 min of evaluation or not at all
 export const SYMBOLS = ["AAPL", "NVDA", "TSLA", "SPY", "BTC", "ETH", "EUR/USD"];
 export const WEIGHTS = { trend: 25, momentum: 20, volume: 15, entry: 15, rr: 15, context: 10 };
@@ -205,6 +205,24 @@ export function alertDecision(setup, alertLog, now, opts = {}) {
   return { send: true, key };
 }
 
+
+export function twelveTimeToUtcMs(datetime) {
+  // Twelve Data datetime is exchange wall time (America/New_York for US
+  // stocks; EUR/USD series also returned in that zone in test). Convert
+  // wall time to UTC using Intl offset, never append Z blindly.
+  const m = String(datetime).match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if (!m) return Date.parse(datetime);
+  const [,Y,Mo,D,H,Mi,Se] = m.map(Number);
+  let utc = Date.UTC(Y, Mo-1, D, H, Mi, Se||0);
+  for (let i=0;i<2;i++) {
+    const parts = new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).formatToParts(new Date(utc));
+    const g=t=>Number(parts.find(x=>x.type===t).value);
+    const asUtc = Date.UTC(g("year"),g("month")-1,g("day"),g("hour"),g("minute"),g("second"));
+    utc += Date.UTC(Y,Mo-1,D,H,Mi,Se||0) - asUtc;
+  }
+  return utc;
+}
+
 // ---------- providers (existing only; secrets are test-Worker secrets) ----------
 export function fixtureData(symbol, now = Date.now()) {
   // Deterministic labelled fixture — never live, never pushed.
@@ -253,7 +271,7 @@ export async function providerCandles(env, symbol, fetchFn = fetch, now = Date.n
   const sym = encodeURIComponent(symbol);
   const j = await fetchJson(fetchFn, "https://api.twelvedata.com/time_series?symbol=" + sym + "&interval=1h&outputsize=120&apikey=" + env.TWELVE_DATA_API_KEY);
   const candles = (j.values || []).slice().reverse().map(v => ({
-    t: Date.parse(v.datetime.replace(" ", "T") + "Z"), o: +v.open, h: +v.high, l: +v.low, c: +v.close,
+    t: twelveTimeToUtcMs(v.datetime), o: +v.open, h: +v.high, l: +v.low, c: +v.close,
     v: symbol === "EUR/USD" ? null : (v.volume != null ? +v.volume : null) }));
   return { candles, provider: "twelve", source: "Twelve Data", genuine: candles.length >= 55 };
 }
@@ -369,7 +387,7 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
       const cm = state.candleMeta[symbol];
       if (!marketOpen(symbol, new Date(now)) && symbol !== "BTC" && symbol !== "ETH" && cm?.genuine) {
         log.skipped = "market closed, genuine candles retained";
-      } else if (cm?.genuine && now - cm.fetchedAt < 55*60*1000) {
+      } else if (cm?.genuine && now - cm.fetchedAt < 55*60*1000 && cm.lastCandleAt <= now + 5*60*1000 && now - cm.lastCandleAt < 3*3600*1000) {
         log.skipped = "genuine candles fresh (<55m), provider call saved";
         log.candleSource = cm.source; log.candles = cm.count;
       } else {
