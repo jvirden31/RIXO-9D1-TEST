@@ -23,7 +23,10 @@ EUR/USD max score 85 (no genuine volume).</p>
 <div style="margin-top:10px"><b>Admin token</b> <span class="muted">(test endpoints locked)</span><br>
 <button id="claimBtn">Claim admin token (once)</button>
 <input id="tokenIn" placeholder="or paste existing token" style="padding:10px;border-radius:8px;border:1px solid #a855f7;background:#09070f;color:#fff;width:65%">
-<button id="tokenSave">Save token</button><div id="authStatus" class="muted"></div></div></div>
+<button id="tokenSave">Save token</button>
+<button id="tokenCopy">Copy saved token</button>
+<div class="muted"><small>Copy saved token only to paste into the Home Screen icon's Save token field. Never share it, screenshot it, or paste it in chat.</small></div>
+<div id="authStatus" class="muted"></div></div></div>
 <div id="setups"></div>
 <script>
 const API="https://rixo-hunter-test.jvirden31.workers.dev";
@@ -97,5 +100,8 @@ $("claimBtn").onclick=async()=>{try{const r=await fetch(API+"/admin/claim",{meth
   if(r.ok&&j.token){localStorage.setItem("hunter_admin_token_v1",j.token);$("authStatus").textContent="Token claimed and saved on this phone.";load()}
   else $("authStatus").textContent="Claim: "+(j.error||r.status)}catch(e){$("authStatus").textContent="Claim error: "+e.message}};
 $("tokenSave").onclick=()=>{const v=$("tokenIn").value.trim();if(v){localStorage.setItem("hunter_admin_token_v1",v);$("tokenIn").value="";$("authStatus").textContent="Token saved on this phone.";load()}};
+$("tokenCopy").onclick=async()=>{const v=tok();if(!v){$("authStatus").textContent="No saved token on this page yet. Claim or paste+Save first.";return}
+  try{await navigator.clipboard.writeText(v);$("authStatus").textContent="Saved token copied. Paste it into the Home Screen icon's token field, then tap Save token. Never share it."}
+  catch(e){$("tokenIn").value=v;$("tokenIn").select();$("authStatus").textContent="Clipboard blocked — token shown in the field above. Long-press, Copy, then clear the field. Never share it."}};
 load();
 </script></body></html>
