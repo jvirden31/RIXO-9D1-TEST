@@ -19,16 +19,24 @@ EUR/USD max score 85 (no genuine volume).</p>
 <button id="refresh">Refresh</button>
 <button id="pushBtn">Enable test push</button>
 <button id="pushTest">Send test push</button>
-<div id="pushStatus" class="muted"></div></div>
+<div id="pushStatus" class="muted"></div>
+<div style="margin-top:10px"><b>Admin token</b> <span class="muted">(test endpoints locked)</span><br>
+<button id="claimBtn">Claim admin token (once)</button>
+<input id="tokenIn" placeholder="or paste existing token" style="padding:10px;border-radius:8px;border:1px solid #a855f7;background:#09070f;color:#fff;width:65%">
+<button id="tokenSave">Save token</button><div id="authStatus" class="muted"></div></div></div>
 <div id="setups"></div>
 <script>
 const API="https://rixo-hunter-test.jvirden31.workers.dev";
 const $=id=>document.getElementById(id);
+const tok=()=>localStorage.getItem("hunter_admin_token_v1")||"";
+const authH=()=>({"x-hunter-admin":tok()});
 function esc(s){return String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
 async function load(){
   try{
     const h=await (await fetch(API+"/health")).json();
-    const s=await (await fetch(API+"/state")).json();
+    const sr=await fetch(API+"/state",{headers:authH()});
+    if(sr.status===401){$("status").innerHTML="Locked. Tap <b>Claim admin token (once)</b> below — token stays on this phone.";$("setups").innerHTML="";return}
+    const s=await sr.json();
     $("status").innerHTML="Worker "+esc(h.version)+" · quiet hours: "+(s.quiet?"ON (10 PM–8 AM)":"off")+
       " · push registered: "+(s.pushRegistered?"yes":"no")+
       "<br>Live secrets present — Finnhub: "+(h.secretsPresent.finnhub?"yes":"NO (fixture data, labelled)")+
@@ -75,15 +83,19 @@ $("pushBtn").onclick=async()=>{
     const key=Uint8Array.from(atob(h.vapidPublicKey.replace(/-/g,"+").replace(/_/g,"/")+"=".repeat((4-h.vapidPublicKey.length%4)%4)),c=>c.charCodeAt(0));
     const old=await reg.pushManager.getSubscription(); if(old)await old.unsubscribe();
     const sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:key});
-    const r=await fetch(API+"/push/register",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(sub)});
+    const r=await fetch(API+"/push/register",{method:"POST",headers:{"content-type":"application/json",...authH()},body:JSON.stringify(sub)});
     $("pushStatus").textContent="Push register: "+r.status+" (separate test subscription; no lock-screen dollars)";
     load();
   }catch(e){$("pushStatus").textContent="Push error: "+e.message+" — on iPhone, Add to Home Screen first, then open from icon."}
 };
 $("pushTest").onclick=async()=>{
-  try{const r=await fetch(API+"/push/test",{method:"POST"});const j=await r.json();
+  try{const r=await fetch(API+"/push/test",{method:"POST",headers:authH()});const j=await r.json();
     $("pushStatus").textContent="Test push provider status: "+(j.providerStatus??j.error)+" (accepted ≠ delivered)";
   }catch(e){$("pushStatus").textContent="Test push error: "+e.message}
 };
+$("claimBtn").onclick=async()=>{try{const r=await fetch(API+"/admin/claim",{method:"POST"});const j=await r.json();
+  if(r.ok&&j.token){localStorage.setItem("hunter_admin_token_v1",j.token);$("authStatus").textContent="Token claimed and saved on this phone.";load()}
+  else $("authStatus").textContent="Claim: "+(j.error||r.status)}catch(e){$("authStatus").textContent="Claim error: "+e.message}};
+$("tokenSave").onclick=()=>{const v=$("tokenIn").value.trim();if(v){localStorage.setItem("hunter_admin_token_v1",v);$("tokenIn").value="";$("authStatus").textContent="Token saved on this phone.";load()}};
 load();
 </script></body></html>

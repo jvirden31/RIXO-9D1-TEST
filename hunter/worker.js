@@ -7,7 +7,7 @@
 // providers only. Stocks/forex live only if test Worker secrets
 // FINNHUB_API_KEY / TWELVE_DATA_API_KEY are set by Hbk in the dashboard;
 // otherwise labelled fixture data, never shown as live, never pushed.
-const VERSION = "hunter-test-7";
+const VERSION = "hunter-test-8";
 export const SETUP_TTL_MS = 10*60*1000; // stored setup expiry; alert slots every 8 min, send within 10 min of evaluation or not at all
 export const SYMBOLS = ["AAPL", "NVDA", "TSLA", "SPY", "BTC", "ETH", "EUR/USD"];
 export const WEIGHTS = { trend: 25, momentum: 20, volume: 15, entry: 15, rr: 15, context: 10 };
@@ -19,7 +19,7 @@ const b64u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,
 const ub64 = s => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
 const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
 const CORS = { "access-control-allow-origin": "https://jvirden31.github.io",
-  "access-control-allow-headers": "content-type", "access-control-allow-methods": "GET,POST,OPTIONS" };
+  "access-control-allow-headers": "content-type, x-hunter-admin", "access-control-allow-methods": "GET,POST,OPTIONS" };
 const J = (o, s = 200) => Response.json(o, { status: s, headers: CORS });
 export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 export const round2 = v => Math.round(v * 100) / 100;
@@ -228,6 +228,8 @@ export function alertDecision(setup, alertLog, now, opts = {}) {
   if (!setup.evaluatedAt || !setup.fresh?.ok) return { send: false, reason: "quote was not fresh at evaluation" };
   if (now > setup.expiresAt) return { send: false, reason: "expired" };
   if (quietNow(new Date(now), opts.tz)) return { send: false, reason: "quiet hours — held alert expires, no morning burst", heldExpired: true };
+  if (!setup.candleAt || !isFinite(setup.candleAt) || now - setup.candleAt > 3*3600*1000 || setup.candleAt > now + 3600*1000)
+    return { send: false, reason: "stale/missing candles" };
   const key = setup.symbol + "|" + setup.direction + "|" + Math.round(setup.entryZone[0] * 100) + "|" + Math.floor(setup.score / 5);
   const prev = (alertLog || []).find(a => a.key === key);
   if (prev && now - prev.at < 4 * 3600 * 1000) return { send: false, reason: "duplicate/cooldown", key };
@@ -360,6 +362,26 @@ function quotaHit(state, provider, now) {
   state.quota[day][provider] = (state.quota[day][provider] || 0) + 1;
   return false;
 }
+export function providerFor(layer, symbol, env) {
+  if (symbol === "BTC" || symbol === "ETH") return "kraken";
+  if (layer === "candle") return env.TWELVE_DATA_API_KEY ? "twelve" : "fixture";
+  if (symbol === "EUR/USD") return env.TWELVE_DATA_API_KEY ? "twelve" : "fixture";
+  return env.FINNHUB_API_KEY ? "finnhub" : "fixture";
+}
+const CAPS = { twelve: QUOTA_CAPS.twelvePerDay, finnhub: QUOTA_CAPS.finnhubPerDay, kraken: QUOTA_CAPS.krakenPerDay };
+async function reserveQuota(stub, state, provider, now) {
+  // Reserve BEFORE any provider fetch, atomically in the DO, so concurrent
+  // invocations cannot bypass the cap. Count stays consumed on provider
+  // failure (provider may have counted it) — fail safe, $0.
+  const day = new Date(now).toISOString().slice(0, 10);
+  state.quota[day] = state.quota[day] || { twelve: 0, finnhub: 0, kraken: 0, fixture: 0 };
+  if (!CAPS[provider]) { state.quota[day][provider] = (state.quota[day][provider]||0)+1; return { ok: true, count: state.quota[day][provider] }; }
+  const r = await stub.fetch("https://hunter/quota-reserve", { method: "POST",
+    body: JSON.stringify({ day, provider, cap: CAPS[provider], floor: state.quota[day][provider] || 0 }) });
+  const j = await r.json();
+  state.quota[day][provider] = j.count;
+  return j;
+}
 export function layerForMinute(minute) { // cron */1; exactly one layer per invocation
   // 16-minute cycle: 7 quote minutes (one symbol each) + alert +
   // 7 candle minutes (one symbol each) + alert. Candle provider call is
@@ -383,15 +405,21 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
   const log = { layer, symbol: symbol || null, at: new Date(now).toISOString(), version: VERSION };
   if (!state.enabled) { log.skipped = "hunter shutdown flag on (9D-2 unaffected — separate system)"; console.log(JSON.stringify(log)); return log; }
   if (state.lock && now - state.lock < 90000) { log.skipped = "overlap lock"; console.log(JSON.stringify(log)); return log; }
+  // Atomic DO lock: concurrent invocations cannot both proceed.
+  const lockRes = await stub.fetch("https://hunter/lock-acquire", { method: "POST", body: JSON.stringify({ now, ttlMs: 90000 }) }).then(r=>r.json()).catch(()=>({ok:true,owner:null}));
+  if (!lockRes.ok) { log.skipped = "overlap lock"; log.overlapBlocked = true; console.log(JSON.stringify(log)); return log; }
+  log.lockOwner = !!lockRes.owner;
   state.lock = now;
   try {
     if (layer === "quote") {
       if (!marketOpen(symbol, new Date(now)) && symbol !== "BTC" && symbol !== "ETH") {
         log.skipped = "market closed";
       } else {
-        const res = await providerQuote(env, symbol, fetchFn, now);
-        if (quotaHit(state, res.provider, now)) { log.skipped = "quota cap " + res.provider; }
+        const provider = providerFor("quote", symbol, env);
+        const reserved = await reserveQuota(stub, state, provider, now);
+        if (!reserved.ok) { log.skipped = "quota cap " + provider + " (reserved before fetch, provider not called)"; log.quotaCount = reserved.count; }
         else {
+          const res = await providerQuote(env, symbol, fetchFn, now);
           state.quotes[symbol] = res.quote; log.provider = res.provider;
           log.live = res.quote.live; log.missingSecret = res.missingSecret || null;
           state.candleMeta = state.candleMeta || {};
@@ -421,9 +449,11 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
         log.skipped = "genuine candles fresh (<55m), provider call saved";
         log.candleSource = cm.source; log.candles = cm.count;
       } else {
-        const res = await providerCandles(env, symbol, fetchFn, now);
-        if (quotaHit(state, res.provider, now)) log.skipped = "quota cap " + res.provider;
-        else { state.candles[symbol] = res.candles.slice(-120); log.provider = res.provider;
+        const provider = providerFor("candle", symbol, env);
+        const reserved = await reserveQuota(stub, state, provider, now);
+        if (!reserved.ok) { log.skipped = "quota cap " + provider + " (reserved before fetch, provider not called)"; log.quotaCount = reserved.count; }
+        else { const res = await providerCandles(env, symbol, fetchFn, now);
+          state.candles[symbol] = res.candles.slice(-120); log.provider = res.provider;
           log.candles = res.candles.length; log.missingSecret = res.missingSecret || null;
           state.candleMeta[symbol] = { source: res.source, provider: res.provider, genuine: !!res.genuine,
             rejected: res.rejected || 0, fetchedAt: now, count: state.candles[symbol].length,
@@ -440,11 +470,15 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
       for (const s of setups) {
         const d = alertDecision(s, state.alertLog, now);
         if (d.send && state.pushSub) {
-          const status = await pushSend(env, state.pushSub, JSON.stringify({
-            title: "RIXO Hunter TEST", body: "Strong setup. Open test page to verify. PROPOSAL — NOT AN ORDER." }), fetchFn);
-          state.alertLog.push({ key: d.key, at: now, providerStatus: status });
-          log.pushed = s.symbol; log.providerStatus = status;
-        } else if (s.strong) log.notPushed = d.reason;
+          try {
+            const status = await pushSend(env, state.pushSub, JSON.stringify({
+              title: "RIXO Hunter TEST", body: "Strong setup. Open test page to verify. PROPOSAL — NOT AN ORDER." }), fetchFn);
+            log.providerStatus = status; // accepted != delivered
+            if (status === 404 || status === 410) { state.pushSub = null; log.pushSubscriptionRemoved = status; log.notPushed = "push subscription gone ("+status+"), removed; re-register on iPhone"; }
+            else if (status >= 200 && status < 300) { state.alertLog.push({ key: d.key, at: now, providerStatus: status }); log.pushed = s.symbol; }
+            else log.notPushed = "push provider rejected " + status + " (not marked sent, no dedupe entry)";
+          } catch (e) { log.notPushed = "push failed safely: " + String(e && e.message || e); log.pushError = true; }
+        } else if (s.strong) log.notPushed = d.reason || "no push subscription";
       }
     } else log.skipped = "unknown layer";
   } catch (e) {
@@ -452,6 +486,7 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
     state.errors = [...(state.errors || []).slice(-19), { at: now, layer, error: log.error }];
   } finally {
     state.lock = null;
+    if (lockRes?.owner) await stub.fetch("https://hunter/lock-release", { method: "POST", body: JSON.stringify({ owner: lockRes.owner }) }).catch(()=>{});
     state.layers[layer] = { at: now, symbol: symbol || null, skipped: log.skipped || null, error: log.error || null };
     await saveState(stub, state);
   }
@@ -460,7 +495,8 @@ export async function runLayer(env, layer, symbol, fetchFn = fetch, now = Date.n
 }
 
 export class HunterState {
-  constructor(state) { this.state = state; }
+  constructor(state) { this.state = state; this.queue = Promise.resolve(); }
+  enqueue(fn) { const run = () => fn(); this.queue = this.queue.then(run, run); return this.queue; }
   async fetch(req) {
     const u = new URL(req.url);
     if (u.pathname === "/vapid") {
@@ -474,6 +510,51 @@ export class HunterState {
       }
       return Response.json(v);
     }
+    if (u.pathname === "/admin-claim" && req.method === "POST") return this.enqueue(async () => {
+      if (await this.state.storage.get("adminHash")) return Response.json({ error: "already claimed" }, { status: 409 });
+      const token = b64u(crypto.getRandomValues(new Uint8Array(32)));
+      await this.state.storage.put("adminHash", await sha256Hex(token));
+      return Response.json({ token }); // returned once only; hash stored
+    });
+    if (u.pathname === "/admin-status") return Response.json({ claimed: !!(await this.state.storage.get("adminHash")) });
+    if (u.pathname === "/admin-verify" && req.method === "POST") {
+      const { token } = await req.json().catch(() => ({}));
+      const hash = await this.state.storage.get("adminHash");
+      if (!hash || !token) return Response.json({ ok: false });
+      return Response.json({ ok: timingEq(await sha256Hex(String(token)), hash) });
+    }
+    if (u.pathname === "/rate" && req.method === "POST") return this.enqueue(async () => {
+      const { key, limit, windowMs, now } = await req.json().catch(() => ({}));
+      const k = "rate:" + String(key).slice(0, 120);
+      let r = await this.state.storage.get(k);
+      if (!r || now >= r.resetAt) r = { count: 0, resetAt: now + windowMs };
+      r.count++;
+      await this.state.storage.put(k, r);
+      return Response.json({ ok: r.count <= limit, count: r.count, resetAt: r.resetAt });
+    });
+    if (u.pathname === "/quota-reserve" && req.method === "POST") return this.enqueue(async () => {
+      const { day, provider, cap, floor } = await req.json().catch(() => ({}));
+      const k = "quota:" + day + ":" + provider;
+      let count = Math.max((await this.state.storage.get(k)) || 0, floor || 0);
+      if (count >= cap) { await this.state.storage.put(k, count); return Response.json({ ok: false, count, cap }); }
+      count++;
+      await this.state.storage.put(k, count);
+      return Response.json({ ok: true, count, cap });
+    });
+    if (u.pathname === "/lock-acquire" && req.method === "POST") return this.enqueue(async () => {
+      const { now, ttlMs } = await req.json().catch(() => ({}));
+      const cur = await this.state.storage.get("lock");
+      if (cur && now < cur.until) return Response.json({ ok: false, until: cur.until });
+      const owner = b64u(crypto.getRandomValues(new Uint8Array(12)));
+      await this.state.storage.put("lock", { owner, until: now + ttlMs });
+      return Response.json({ ok: true, owner });
+    });
+    if (u.pathname === "/lock-release" && req.method === "POST") return this.enqueue(async () => {
+      const { owner } = await req.json().catch(() => ({}));
+      const cur = await this.state.storage.get("lock");
+      if (cur && cur.owner === owner) await this.state.storage.delete("lock");
+      return Response.json({ ok: true });
+    });
     if (req.method === "POST") {
       const s = await req.json().catch(() => null);
       if (!s) return Response.json({ error: "bad state" }, { status: 400 });
@@ -482,6 +563,58 @@ export class HunterState {
     }
     return Response.json(await this.state.storage.get("state") || blankState());
   }
+}
+
+// ---------- admin auth (test endpoints) ----------
+// Token claimed once from the test page (stored hashed in DO, shown once,
+// kept in page localStorage), or env secret HUNTER_ADMIN_TOKEN override /
+// recovery if set in dashboard. No token in logs/responses after claim.
+export async function sha256Hex(str) {
+  const d = await crypto.subtle.digest("SHA-256", enc.encode(str));
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+export function timingEq(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0; for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+function stubOf(env) { return env.HUNTER_STATE.get(env.HUNTER_STATE.idFromName("hunter-test")); }
+async function rateCheck(env, key, limit) {
+  try {
+    const r = await stubOf(env).fetch("https://hunter/rate", { method: "POST",
+      body: JSON.stringify({ key, limit, windowMs: 3600e3, now: Date.now() }) });
+    return (await r.json()).ok;
+  } catch { return true; }
+}
+async function authorize(req, env) {
+  const ip = req.headers.get("cf-connecting-ip") || "unknown";
+  if (!(await rateCheck(env, "req:" + ip, 240))) return { ok: false, status: 429, error: "rate limited" };
+  const token = req.headers.get("x-hunter-admin") || "";
+  let ok = false;
+  if (env.HUNTER_ADMIN_TOKEN) ok = timingEq(token, env.HUNTER_ADMIN_TOKEN);
+  else if (token) {
+    const r = await stubOf(env).fetch("https://hunter/admin-verify", { method: "POST", body: JSON.stringify({ token }) }).catch(() => null);
+    ok = !!(r && (await r.json().catch(() => ({}))).ok);
+  }
+  if (!ok) {
+    if (!(await rateCheck(env, "authfail:" + ip, 30))) return { ok: false, status: 429, error: "rate limited" };
+    return { ok: false, status: 401, error: "unauthorized — claim/enter admin token on test page" };
+  }
+  return { ok: true };
+}
+async function readJson(req, maxBytes = 16384) {
+  const text = await req.text();
+  if (text.length > maxBytes) return { error: "body too large", status: 413 };
+  if (!text) return { value: {} };
+  try { return { value: JSON.parse(text) }; } catch { return { error: "invalid JSON", status: 400 }; }
+}
+export function validSubscription(sub) {
+  if (!sub || typeof sub.endpoint !== "string" || sub.endpoint.length > 2048) return false;
+  let u; try { u = new URL(sub.endpoint); } catch { return false; }
+  if (u.protocol !== "https:") return false;
+  const k = sub.keys || {};
+  return typeof k.p256dh === "string" && k.p256dh.length >= 40 && k.p256dh.length <= 200 &&
+    typeof k.auth === "string" && k.auth.length >= 10 && k.auth.length <= 100;
 }
 
 export default {
@@ -496,41 +629,65 @@ export default {
     if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
     if (path === "/health") {
       const v = await getVapid(env).catch(() => ({ pub: null }));
+      const claimed = env.HUNTER_ADMIN_TOKEN ? true :
+        await stubOf(env).fetch("https://hunter/admin-status").then(r=>r.json()).then(j=>!!j.claimed).catch(()=>null);
       return J({ ok: true, worker: "rixo-hunter-test", version: VERSION, test: true,
-        vapidPublicKey: v.pub, universe: SYMBOLS, weights: WEIGHTS,
+        vapidPublicKey: v.pub, universe: SYMBOLS, weights: WEIGHTS, adminClaimed: claimed,
         secretsPresent: { finnhub: !!env.FINNHUB_API_KEY, twelve: !!env.TWELVE_DATA_API_KEY },
-        note: "isolated TEST, proposals only, no order path, production untouched" });
+        note: "isolated TEST, proposals only, no order path, production untouched; sensitive endpoints require admin token" });
+    }
+    if (path === "/admin/claim" && req.method === "POST") {
+      const ip = req.headers.get("cf-connecting-ip") || "unknown";
+      if (!(await rateCheck(env, "claim:" + ip, 5))) return J({ error: "rate limited" }, 429);
+      if (env.HUNTER_ADMIN_TOKEN) return J({ error: "admin token set via dashboard secret; claim disabled" }, 409);
+      const r = await stubOf(env).fetch("https://hunter/admin-claim", { method: "POST" });
+      const j = await r.json();
+      if (!r.ok) return J({ error: "already claimed — enter existing token, or set HUNTER_ADMIN_TOKEN secret in dashboard to recover" }, 409);
+      return J({ ok: true, token: j.token, note: "shown once; page stores it locally" });
+    }
+    const sensitive = ["/state", "/run", "/push/register", "/push/test", "/shutdown"];
+    if (sensitive.includes(path)) {
+      const auth = await authorize(req, env);
+      if (!auth.ok) return J({ error: auth.error }, auth.status);
     }
     if (path === "/state") {
       const { state } = await loadState(env);
-      const { pushSub, ...safe } = state;
+      const { pushSub, candles, ...safe } = state; // raw candles + subscription never returned
       return J({ ok: true, test: true, ...safe, pushRegistered: !!pushSub,
         quiet: quietNow(), secretsPresent: { finnhub: !!env.FINNHUB_API_KEY, twelve: !!env.TWELVE_DATA_API_KEY } });
     }
-    if (path === "/run" && req.method === "POST") { // manual separated test cycle
-      const { layer, symbol } = await req.json().catch(() => ({}));
+    if (path === "/run" && req.method === "POST") {
+      const { value, error, status } = await readJson(req);
+      if (error) return J({ error }, status);
+      const { layer, symbol } = value;
       if (!["quote", "candle", "alert"].includes(layer)) return J({ error: "layer quote|candle|alert" }, 400);
       if (layer !== "alert" && !SYMBOLS.includes(symbol)) return J({ error: "bad symbol" }, 400);
       return J(await runLayer(env, layer, symbol || null));
     }
     if (path === "/push/register" && req.method === "POST") {
-      const sub = await req.json().catch(() => null);
-      if (!sub?.endpoint || !sub?.keys) return J({ error: "bad subscription" }, 400);
+      const { value: sub, error, status } = await readJson(req);
+      if (error) return J({ error }, status);
+      if (!validSubscription(sub)) return J({ error: "bad subscription" }, 400);
       const { stub, state } = await loadState(env);
-      state.pushSub = sub; await saveState(stub, state);
+      state.pushSub = { endpoint: sub.endpoint, keys: sub.keys, expirationTime: sub.expirationTime ?? null };
+      await saveState(stub, state);
       return J({ ok: true, test: true });
     }
     if (path === "/push/test" && req.method === "POST") {
       const { state } = await loadState(env);
       if (!state.pushSub) return J({ error: "no subscription" }, 400);
-      const status = await pushSend(env, state.pushSub, JSON.stringify({
-        title: "RIXO Hunter TEST", body: "Test alert. Open test page to verify. PROPOSAL — NOT AN ORDER." }));
-      return J({ ok: true, providerStatus: status, note: "accepted != delivered" });
+      try {
+        const status = await pushSend(env, state.pushSub, JSON.stringify({
+          title: "RIXO Hunter TEST", body: "Test alert. Open test page to verify. PROPOSAL — NOT AN ORDER." }));
+        return J({ ok: true, providerStatus: status, note: "accepted != delivered" });
+      } catch (e) { return J({ error: "push failed safely: " + String(e && e.message || e) }, 502); }
     }
     if (path === "/shutdown" && req.method === "POST") {
-      const { enabled } = await req.json().catch(() => ({}));
+      const { value, error, status } = await readJson(req);
+      if (error) return J({ error }, status);
+      if (typeof value.enabled !== "boolean") return J({ error: "enabled boolean required" }, 400);
       const { stub, state } = await loadState(env);
-      state.enabled = enabled !== false; await saveState(stub, state);
+      state.enabled = value.enabled; await saveState(stub, state);
       return J({ ok: true, enabled: state.enabled, note: "Hunter test only; 9D-2 separate and unaffected" });
     }
     return J({ error: "not found" }, 404);
